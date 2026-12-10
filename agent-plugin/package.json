@@ -1,0 +1,52 @@
+{
+  "name": "@colinap/dsh-scene-flow-agent",
+  "version": "0.5.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chenyuecode/dsh-flow-agent.git",
+    "directory": "agent-plugin"
+  },
+  "private": true,
+  "type": "module",
+  "description": "在独立工作区对话梳理流程，导出当前层流程图、会话记录和诊断日志。",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.mjs",
+    "server/*.mjs",
+    "shared/*.mjs",
+    "client/diagram/*.mjs",
+    "client/diagram/vendor/*.mjs",
+    "client/diagram/vendor/LICENSE",
+    "client/diagram/vendor/NOTICE.md",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "vendor/LICENSE",
+    "vendor/NOTICE.md",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": ["darwin"]
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}
