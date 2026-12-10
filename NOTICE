@@ -1,0 +1,14 @@
+DSH Flow Agent (流程梳理智能体)
+Copyright 2026 chenyuecode and contributors
+
+Original project code is licensed under the Apache License, Version 2.0.
+
+The flowchart renderer includes code from Oliver13211/dsh-plugin-flowchart
+under the MIT License. Its attribution and license are in agent-plugin/vendor/
+(vendor/ in the installed package).
+
+The Windows PDF renderer uses PDFKit, SVG-to-PDFKit and Noto Sans CJK SC.
+Their licenses and additional bundled notices are in windows/pdf-runtime/
+(server/pdf-runtime/ in the installed Windows package).
+
+DeepSeek Harness is a separate host application.
