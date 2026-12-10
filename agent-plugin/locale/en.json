@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Process Mapping Agent",
+    "description": "Map a process in conversation and export the current diagram as PNG, JPG or PDF. Conversation and diagnostic logs are also available."
+  }
+}
