@@ -1,0 +1,1 @@
+export const MAX_LAYOUT_COORDINATE = 100_000
