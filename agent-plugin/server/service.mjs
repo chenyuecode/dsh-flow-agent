@@ -1,16 +1,21 @@
+import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { applyOperations, diffGraph, GraphEditError, sameGraph } from '../shared/graph.mjs'
+import { applyOperations, diffGraph, emptyGraph, GRAPH_LIMITS, GraphCapacityError, GraphEditError, sameGraph } from '../shared/graph.mjs'
 import { formatLog } from '../shared/log.mjs'
+import { readConnection, requireAddedConnection } from './connection-state.mjs'
 import { diagnostics, reportableConfig } from './diagnostics.mjs'
 import { exportDiagramPdf } from './diagram-pdf.mjs'
-import { applyLayoutRequest, forgetLayoutNodes } from './layout-state.mjs'
+import { applyLayoutRequest, reconcileLayout, requireLayoutRevision } from './layout-state.mjs'
 import { AgentError } from './model.mjs'
+import { applyMindOperations } from './mind-map.mjs'
+import { rememberMindEdit, resolveMindTarget, sameTarget, targetRef, undoMindEdit } from './mind-turn.mjs'
 import { resolveNodeInput } from './node-input.mjs'
-import { buildPrompt, decodeReply } from './prompt.mjs'
+import { buildPrompt, checkProposal, correctionHint, decodeReply } from './prompt.mjs'
 import {
   addSession, checkedNode, detachRemovedNodes, ensureSubflow, MAX_TEXT_LENGTH, publicSession, requireActive,
   rootIdOf, saveNodeNote, scopeTrail, sessionFor, UNTITLED,
 } from './scopes.mjs'
+import { manageSession, sessionHistory } from './session-history.mjs'
 import { speechStatus, transcribe } from './speech.mjs'
 import { failPendingTurn, isPending, SessionStore, touchSession } from './store.mjs'
 
@@ -47,7 +52,7 @@ function requestedRebuild(text, previous) {
     || /\b(?:do not|don't|no need to|not)\s+(?:replace|restart|rebuild|start over)/iu.test(request)) return false
   if (previous?.model.errorCode === REPLACEMENT_CONFIRMATION
     && /^(?:是|是的|对|对的|好|好的|确认|确定|可以|同意|yes|confirm)$/iu.test(request)) return true
-  const wholeDiagram = '整图|整张(?:图|流程图)|整个流程(?:图)?|全流程|流程图|这张图|一遍'
+  const wholeDiagram = '整图|整张(?:图|流程图|脑图|思维导图)|整[个幅](?:流程图?|脑图|思维导图)|全流程|流程图|脑图|思维导图|这张图|一遍'
   const direct = new RegExp(
     `^(?:(?:现在|那就|请你|请|帮我|麻烦你|我想|我要|我需要|我确认|确认|整体)\\s*)*(?:`
     + `(?:(?:重做|重画|重建|重新梳理|重新整理|重新绘制|重新画|清空|从头梳理|从头开始|推倒重来)(?:${wholeDiagram})?)|`
@@ -57,16 +62,24 @@ function requestedRebuild(text, previous) {
     || /^(?:please\s+)?(?:replace (?:the )?(?:(?:whole|entire) )?(?:graph|workflow)|start over)\b/iu.test(request)
 }
 
-function editGraph(session, turn, response, previous) {
-  if (session.graph.nodes.length && response.operations.some(item => item?.op === 'replaceGraph')
+function editGraph(session, turn, response, previous, manual = false) {
+  const mind = session.diagramType === 'mindmap'
+  if (session.graph.nodes.length && response.operations.some(item => item?.op === (mind ? 'createMap' : 'replaceGraph'))
     && !requestedRebuild(turn.modelText ?? turn.text, previous)) {
-    throw new AgentError('请确认是否需要重做整张流程图。', 409, REPLACEMENT_CONFIRMATION)
+    throw new AgentError(mind ? '请确认是否需要重做整张脑图。' : '请确认是否需要重做整张流程图。', 409, REPLACEMENT_CONFIRMATION)
   }
+  const removedIds = new Set(response.operations.filter(op => op?.op === 'removeNode').map(op => op.id))
   let next
   try {
-    next = applyOperations(session.graph, response.operations)
+    if (manual && mind && response.operations.length === 1 && response.operations[0]?.op === 'clearMap') {
+      if (response.operations[0].id !== session.graph.nodes[0]?.id) throw new GraphEditError('请选择当前中心主题。')
+      next = emptyGraph()
+    } else next = mind ? applyMindOperations(session.graph, response.operations, turn.targetTopic?.id, removedIds) : applyOperations(session.graph, response.operations)
   } catch (error) {
     if (!(error instanceof GraphEditError)) throw error
+    // Capacity cannot be fixed by retrying the same request or dropping branches.
+    if (error instanceof GraphCapacityError) throw new AgentError(error.message, 422, error.code)
+    if (manual) throw new AgentError(error.message, 422, 'INVALID_GRAPH_EDIT')
     const index = error.message.match(/^第 (\d{1,3}) 项操作/u)?.[1]
     throw new AgentError(
       index ? `模型返回的第 ${index} 项改图操作未通过校验，本轮未提交。` : '模型返回的改图操作未通过校验，本轮未提交。',
@@ -74,17 +87,27 @@ function editGraph(session, turn, response, previous) {
       'INVALID_GRAPH_EDIT',
     )
   }
-  const removedIds = new Set(response.operations.filter(operation => operation.op === 'removeNode').map(operation => operation.id))
-  const beforeById = new Map(session.graph.nodes.map(node => [node.id, node]))
-  const replacedNodes = next.nodes.filter(node => removedIds.has(node.id) && beforeById.has(node.id))
-  if (replacedNodes.length === 0 && sameGraph(session.graph, next)) return null
-  const changes = diffGraph(session.graph, next)
-  if (replacedNodes.length) {
-    changes.nodesAdded.push(...replacedNodes)
-    changes.nodesRemoved.push(...replacedNodes.map(node => beforeById.get(node.id)))
-    changes.nodesUpdated = changes.nodesUpdated.filter(({ before }) => !removedIds.has(before.id))
+  const changes = diffGraph(session.graph, next, removedIds)
+  if (!changes.nodesRemoved.length && sameGraph(session.graph, next)) return null
+  const edit = { before: session.revision, after: session.revision + 1, changes }
+  if (mind && session.graph.nodes.length && response.operations[0].op === 'createMap') edit.rebuiltMindMap = true
+  if (mind && changes.edgeOrder) {
+    edit.movedTopicIds = response.operations.filter(op => op.op === 'moveBranch')
+      .map(op => op.id === '@selected' ? turn.targetTopic?.id : op.id)
   }
-  return { graph: next, edit: { before: session.revision, after: session.revision + 1, changes } }
+  return { graph: next, edit }
+}
+
+function commitGraphEdit(state, session, turn, edit, time, connection) {
+  if (session.diagramType === 'mindmap') rememberMindEdit(session, turn.id, edit)
+  detachRemovedNodes(state, session, edit.edit.changes.nodesRemoved, time)
+  reconcileLayout(session, edit.edit.changes, { connection })
+  delete session.pendingNodeInput
+  if (edit.graph.title && edit.graph.title !== session.graph.title) session.title = edit.graph.title
+  session.graph = edit.graph
+  session.revision = edit.edit.after
+  turn.afterRevision = session.revision
+  turn.edits.push(edit.edit)
 }
 
 function requestTurn(session, originId, requestId) {
@@ -122,8 +145,8 @@ function logView(session) {
     ...(turn.reply && !turn.errors.length && !turn.questions.length
       ? { notes: [`助手回复：${turn.reply}`] } : {}),
   }))
-  const { id, graph, revision } = session
-  return { id, graph, revision, turns }
+  const { id, graph, revision, diagramType } = session
+  return { id, graph, revision, turns, diagramType }
 }
 
 function resolveRequestedNode(state, session, turn, index, admittedAtRevision) {
@@ -215,12 +238,27 @@ export class FlowAgentService {
         return this.model.info(provider, model, signal)
       }
       case 'setModel': return this.setModel(body.config, signal)
-      case 'newSession': return this.newSession(body.title)
+      case 'newSession': return this.newSession(body.title, body.diagramType)
+      case 'listHistory': {
+        const state = await this.store.read()
+        return { sessions: sessionHistory(state), currentId: state.currentId }
+      }
+      case 'manageSession': return this.store.update(state => manageSession(state, body))
+      case 'editDiagram': return this.editDiagram(body)
       case 'getSession': return this.getSession(body.sessionId)
       case 'updateLayout': return this.updateLayout(body)
       case 'setNodeNote': return this.setNodeNote(body.sessionId, body.nodeId, body.note, body.expectedNote, body.expectedRevision)
       case 'openSubflow': return this.openSubflow(body.sessionId, body.nodeId, body.expectedRevision)
-      case 'send': return this.send(body.sessionId, body.requestId, body.text)
+      case 'send': return this.send(body.sessionId, body.requestId, body.text, body.targetTopic)
+      case 'undoMindTurn': {
+        requestToken(body.requestId)
+        return this.store.update(state => {
+          const session = sessionFor(state, body.sessionId)
+          requireActive(session, state)
+          const changed = undoMindEdit(state, session, body)
+          return { changed, value: { session: publicSession(state, session) } }
+        })
+      }
       case 'exportLog': return this.exportLog(body.sessionId, body.kind)
       case 'exportDiagramPdf': {
         const { session } = await this.getSession(body.sessionId)
@@ -233,7 +271,7 @@ export class FlowAgentService {
 
   async bootstrap() {
     await this.store.update(state => {
-      if (state.currentId) return { changed: false }
+      if (Object.keys(state.sessions).length) return { changed: false }
       addSession(state)
     })
     let catalog = { available: false, providers: [] }
@@ -252,10 +290,10 @@ export class FlowAgentService {
         state.settings = defaults
       })
     }
-    const { currentId, sessions, settings } = await this.store.read()
+    const state = await this.store.read()
+    const { currentId, settings } = state
     return {
-      sessions: Object.values(sessions).filter(session => !session.parentId).sort((a, b) => b.updatedAt - a.updatedAt)
-        .map(({ id, title, updatedAt }) => ({ id, title, updatedAt })),
+      sessions: sessionHistory(state).filter(s => s.status === 'active').map(({ status, ...s }) => s),
       currentId,
       settings: outboundSettings(settings),
       catalog,
@@ -288,25 +326,63 @@ export class FlowAgentService {
     })
   }
 
-  async newSession(title) {
+  async newSession(title, diagramType = 'flow') {
+    if (!['flow', 'mindmap'].includes(diagramType)) throw new AgentError('请选择流程图或脑图。', 400, 'INVALID_DIAGRAM_TYPE')
     if (title !== undefined && (typeof title !== 'string' || !title.trim() || title.length > 120)) {
       throw new AgentError('会话标题须为 1 至 120 个字符。', 400, 'INVALID_SESSION_TITLE')
     }
-    return this.store.update(state => ({ value: { session: publicSession(state, addSession(state, title?.trim())) } }))
+    return this.store.update(state => ({ value: { session: publicSession(state, addSession(state, title?.trim(), { diagramType })) } }))
   }
 
   async getSession(id) {
     const state = await this.store.read()
     const session = sessionFor(state, id)
-    requireActive(session)
+    requireActive(session, state)
     return { session: publicSession(state, session) }
+  }
+
+  async editDiagram({ sessionId, requestId, expectedRevision, operations, connection: input, expectedLayoutRevision }) {
+    requestToken(requestId)
+    if (!Array.isArray(operations) || !operations.length || operations.length > GRAPH_LIMITS.operations) {
+      throw new AgentError('请选择要保存的改动。', 400, 'INVALID_GRAPH_EDIT')
+    }
+    const connection = input === undefined ? undefined : readConnection(input)
+    const identity = [expectedRevision, operations]
+    if (connection) identity.push(expectedLayoutRevision, connection)
+    const signature = createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+    return this.store.update(state => {
+      const session = sessionFor(state, sessionId)
+      requireActive(session, state)
+      const existing = session.turns.find(turn => turn.id === requestId)
+      if (existing) {
+        if (existing.manualSignature !== signature) throw new AgentError('此请求编号已用于其他操作。', 409, 'REQUEST_ID_CONFLICT')
+        return { changed: false, value: { session: publicSession(state, session) } }
+      }
+      if (expectedRevision !== session.revision) throw new AgentError('图已更新，请重新读取后再编辑。', 409, 'GRAPH_REVISION_CHANGED')
+      if (connection) requireLayoutRevision(session, expectedLayoutRevision)
+      if (session.turns.some(isPending)) throw new AgentError('请等当前一轮完成后再手动编辑。', 409, 'SESSION_BUSY')
+      const time = Date.now()
+      const turn = {
+        id: requestId, time, manualSignature: signature, text: '手动编辑' + (session.diagramType === 'mindmap' ? '脑图' : '流程图'),
+        beforeRevision: session.revision, afterRevision: session.revision, edits: [], questions: [], errors: [],
+        model: { selected: null, actual: null, startedAt: null, finishedAt: null, durationMs: null, errorCode: null },
+      }
+      const edit = editGraph(session, turn, { operations }, undefined, true)
+      if (connection) requireAddedConnection(session, operations, edit, connection)
+      if (!edit) return { changed: false, value: { session: publicSession(state, session) } }
+      commitGraphEdit(state, session, turn, edit, time, connection)
+      if (session.title === UNTITLED && edit.graph.nodes.length) session.title = labelFromText(edit.graph.nodes[0].label)
+      session.turns.push(turn)
+      finishLocalTurn(state, session, turn, '已保存第 ' + session.revision + ' 版。')
+      return { value: { session: publicSession(state, session) } }
+    })
   }
 
   async updateLayout(request) {
     requestToken(request.requestId)
     return this.store.update(state => {
       const session = sessionFor(state, request.sessionId)
-      requireActive(session)
+      requireActive(session, state)
       const changed = applyLayoutRequest(state, session, request)
       return { changed, value: { session: publicSession(state, session) } }
     })
@@ -315,6 +391,7 @@ export class FlowAgentService {
   async setNodeNote(id, nodeId, note, expectedNote, expectedRevision) {
     return this.store.update(state => {
       const session = sessionFor(state, id)
+      requireActive(session, state)
       const node = checkedNode(session, nodeId, expectedRevision)
       const changed = saveNodeNote(state, session, node, note, expectedNote)
       return { changed, value: { session: publicSession(state, session) } }
@@ -324,14 +401,17 @@ export class FlowAgentService {
   async openSubflow(id, nodeId, expectedRevision) {
     return this.store.update(state => {
       const parent = sessionFor(state, id)
+      requireActive(parent, state)
+      if (parent.diagramType === 'mindmap') throw new AgentError('请在脑图对话中添加子主题。', 400, 'MINDMAP_SUBFLOW')
       const node = checkedNode(parent, nodeId, expectedRevision)
       const { child, created } = ensureSubflow(state, parent, node)
       return { changed: created, value: { session: publicSession(state, child), parent: publicSession(state, parent) } }
     })
   }
 
-  send(id, requestId, text) {
+  send(id, requestId, text, selectedTopic) {
     requestToken(requestId)
+    const reference = targetRef(selectedTopic)
     if (typeof id !== 'string' || !id || typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT_LENGTH) {
       throw new AgentError('请输入 1 至 30,000 个字符的流程内容。', 400, 'INVALID_TEXT')
     }
@@ -342,22 +422,24 @@ export class FlowAgentService {
       return new AgentError('此请求编号已用于不同的发送内容。', 409, 'REQUEST_ID_CONFLICT')
     }
     if (existing) {
-      if (existing.text !== text) throw conflict()
+      if (existing.text !== text || !sameTarget(existing.targetTopic, reference)) throw conflict()
       return existing.task
     }
     const admission = this.store.update(state => {
       const session = requestScope(state, id, requestId)
+      requireActive(sessionFor(state, rootIdOf(session)), state)
       const prior = requestTurn(session, id, requestId)
       if (prior) {
-        if (prior.text !== text) throw conflict()
+        if (prior.undoOf || prior.manualSignature || prior.text !== text || !sameTarget(prior.targetTopic, reference)) throw conflict()
         return { changed: false, value: false }
       }
       requireActive(session)
+      const targetTopic = resolveMindTarget(session, reference)
       const time = Date.now()
       const model = { selected: state.settings, actual: null, startedAt: null, finishedAt: null, durationMs: null, errorCode: null }
       session.turns.push({
         owner: this.store.owner, id: requestId, text, reply: '', status: 'queued', time, beforeRevision: session.revision,
-        afterRevision: session.revision, edits: [], questions: [], errors: [], model,
+        afterRevision: session.revision, edits: [], questions: [], errors: [], model, ...(targetTopic && { targetTopic }),
       })
       touchSession(state, session, time)
       return { value: true }
@@ -366,7 +448,7 @@ export class FlowAgentService {
       const owned = await admission
       return this.runTurn(id, requestId, owned)
     })()
-    this.#requests.set(key, { text, task })
+    this.#requests.set(key, { text, targetTopic: reference, task })
     task.catch(() => {}).finally(() => this.#requests.delete(key))
     return task
   }
@@ -395,7 +477,15 @@ export class FlowAgentService {
         const admittedAtRevision = turn.beforeRevision
         turn.beforeRevision = session.revision
         turn.afterRevision = session.revision
-        if (!turn.sourceId) {
+        if (turn.targetTopic) {
+          try {
+            turn.targetTopic = resolveMindTarget(session, turn.targetTopic)
+          } catch (error) {
+            finishLocalTurn(state, session, turn, error.message, true)
+            return { value: { result: outcome(state, session, originId) } }
+          }
+        }
+        if (!turn.sourceId && session.diagramType !== 'mindmap') {
           const routed = resolveRequestedNode(state, session, turn, index, admittedAtRevision)
           if (routed) return routed
         }
@@ -416,22 +506,45 @@ export class FlowAgentService {
     const { session, turn, index, trail } = work
     const id = session.id
     const signal = this.#lifetime.signal
-    let reply, edit, failure
+    let reply, edit, failure, retryReason
     try {
-      if (signal.aborted) throw new AgentError('模型请求已取消。', 400, 'ABORTED')
-      const result = await this.model.invoke(turn.model.selected, buildPrompt(session, index, trail), signal, async actual => {
+      const onPrepared = async actual => {
         await this.store.update(state => {
           const current = sessionFor(state, id)
           const active = requestTurn(current, originId, requestId)
-          if (active.status !== 'running' || active.owner !== this.store.owner) return { changed: false }
+          if (active?.status !== 'running' || active.owner !== this.store.owner || current.revision !== turn.beforeRevision)
+            throw new AgentError('图已更新，请读取最新图。', 409, 'GRAPH_REVISION_CHANGED')
           active.model.actual = reportableConfig(actual)
+          if (retryReason) active.model.retryReason = retryReason
           touchSession(state, current)
         })
-      })
-      reply = decodeReply(result.text)
-      if (reply.action === 'edit') edit = editGraph(session, turn, reply, session.turns[index - 1])
+      }
+      // One turn has one owner and a single atomic commit. A second proposal
+      // is only allowed after a failed validation or an interrupted transport.
+      let hint
+      for (;;) {
+        if (signal.aborted) throw new AgentError('模型请求已取消。', 400, 'ABORTED')
+        try {
+          const result = await this.model.invoke(turn.model.selected, buildPrompt(session, index, trail, hint), signal, onPrepared)
+          reply = decodeReply(result.text, session.diagramType)
+          if (reply.action === 'edit') {
+            const proposal = editGraph(session, turn, reply, session.turns[index - 1])
+            if (proposal) checkProposal(session, turn, reply.operations, proposal.graph)
+            edit = proposal
+          }
+          break
+        } catch (error) {
+          hint = correctionHint(error)
+          if (retryReason || signal.aborted || (!hint && error.code !== 'TRANSPORT')) throw error
+          if (error.code === 'TRANSPORT') await delay(450, undefined, { signal })
+          const latest = sessionFor(await this.store.read(), id)
+          const active = requestTurn(latest, originId, requestId)
+          if (active?.status !== 'running' || active.owner !== this.store.owner || latest.revision !== turn.beforeRevision) throw error
+          retryReason = error.code
+        }
+      }
     } catch (error) {
-      failure = clearError(error)
+      failure = signal.aborted ? new AgentError('模型请求已取消。', 400, 'ABORTED') : clearError(error)
     }
     const finishedAt = Date.now()
     return this.store.update(state => {
@@ -448,6 +561,7 @@ export class FlowAgentService {
       completed.model.finishedAt = finishedAt
       completed.model.durationMs = Math.max(0, finishedAt - completed.model.startedAt)
       completed.model.errorCode = failure?.code ?? null
+      if (retryReason) completed.model.retryReason = retryReason
       if (failure?.code === REPLACEMENT_CONFIRMATION) {
         completed.reply = failure.message
         completed.questions.push(failure.message)
@@ -455,18 +569,9 @@ export class FlowAgentService {
         completed.reply = failure.message
         completed.errors.push(failure.message)
       } else {
-        completed.reply = reply.action === 'edit' && !edit ? '本轮提交的操作与当前流程图相同。' : reply.reply
+        completed.reply = reply.action === 'edit' && !edit ? `本轮提交的操作与当前${current.diagramType === 'mindmap' ? '脑图' : '流程图'}相同。` : reply.reply
         if (reply.action === 'clarify') completed.questions.push(reply.reply)
-        if (edit) {
-          detachRemovedNodes(state, current, edit.edit.changes.nodesRemoved, finishedAt)
-          forgetLayoutNodes(current, edit.edit.changes.nodesRemoved)
-          delete current.pendingNodeInput
-          current.graph = edit.graph
-          current.revision = edit.edit.after
-          completed.afterRevision = current.revision
-          completed.edits.push(edit.edit)
-          if (current.graph.title && current.graph.title !== session.graph.title) current.title = current.graph.title
-        }
+        if (edit) commitGraphEdit(state, current, completed, edit, finishedAt)
       }
       if (current.title === UNTITLED) current.title = labelFromText(completed.text)
       touchSession(state, current, finishedAt)
@@ -478,6 +583,7 @@ export class FlowAgentService {
     const state = await this.store.read()
     const rootId = rootIdOf(sessionFor(state, id))
     const session = sessionFor(state, rootId)
+    requireActive(session, state)
     const scopes = Object.values(state.sessions).filter(scope => rootIdOf(scope) === rootId).map(scope => ({
       view: logView(scope),
       trail: scopeTrail(state, scope),

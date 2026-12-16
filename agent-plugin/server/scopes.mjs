@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { emptyGraph } from '../shared/graph.mjs'
+import { mindBranchLayout } from '../shared/mind-tree.mjs'
 import { publicLayout } from './layout-state.mjs'
 import { AgentError } from './model.mjs'
 import { failPendingTurn, isPending, touchSession } from './store.mjs'
@@ -15,7 +16,11 @@ export function sessionFor(state, id) {
   return state.sessions[id]
 }
 
-export function requireActive(session) {
+export function requireActive(session, state) {
+  const status = state?.sessions[rootIdOf(session)]?.historyStatus
+  if (status === 'archived' || status === 'deleted') {
+    throw new AgentError('这段对话已归档或移入回收站，请从历史对话恢复后再继续。', 410, 'SESSION_INACTIVE')
+  }
   if (session.archivedTrail) throw new AgentError(ARCHIVED_MESSAGE, 410, 'SUBFLOW_ARCHIVED')
 }
 
@@ -33,18 +38,24 @@ export function scopeTrail(state, session) {
     trail.push({ id: scope.id, label: node.label })
     scope = parent
   }
-  return [{ id: scope.id, label: '主流程' }, ...trail.reverse()]
+  return [{ id: scope.id, label: scope.diagramType === 'mindmap' ? '脑图' : '主流程' }, ...trail.reverse()]
 }
 
 export function publicSession(state, session) {
   const rootId = rootIdOf(session)
   return {
     id: session.id,
-    title: session.title,
+    title: session.customTitle ?? session.title,
+    ...(session.diagramType && { diagramType: session.diagramType }),
+    ...(session.diagramType === 'mindmap' && {
+      mindBranches: session.mindBranches ?? mindBranchLayout(session.graph),
+      undoableTurnId: session.mindUndo?.at(-1)?.turnId ?? null,
+    }),
     revision: session.revision,
     graph: session.graph,
     layout: publicLayout(session),
-    turns: session.turns.map(({ owner, modelText, local, ...turn }) => turn),
+    turns: session.turns.map(({ owner, modelText, local, manualSignature, ...turn }) =>
+      manualSignature ? { ...turn, manual: true } : turn),
     updatedAt: sessionFor(state, rootId).updatedAt,
     rootId,
     trail: scopeTrail(state, session),
@@ -53,8 +64,9 @@ export function publicSession(state, session) {
   }
 }
 
-export function addSession(state, title = UNTITLED, parent, parentNode) {
+export function addSession(state, title = UNTITLED, { parent, parentNode, diagramType = 'flow' } = {}) {
   const session = { id: randomUUID(), title, revision: 0, graph: emptyGraph(), turns: [], updatedAt: Date.now() }
+  if (diagramType === 'mindmap') session.diagramType = diagramType
   if (parent) {
     session.rootId = rootIdOf(parent)
     session.parentId = parent.id
@@ -110,7 +122,7 @@ export function saveNodeNote(state, session, node, note, expectedNote) {
 export function ensureSubflow(state, parent, node) {
   const details = nodeDetails(parent, node.id)
   if (details.childId) return { child: sessionFor(state, details.childId), created: false }
-  const child = addSession(state, node.label, parent, node)
+  const child = addSession(state, node.label, { parent, parentNode: node })
   parent.nodeDetails = { ...parent.nodeDetails, [node.id]: { ...details, childId: child.id } }
   touchSession(state, parent)
   return { child, created: true }
