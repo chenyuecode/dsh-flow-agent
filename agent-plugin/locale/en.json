@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Process Mapping Agent",
-    "description": "Map a process in conversation and export the current diagram as PNG, JPG or PDF. Conversation and diagnostic logs are also available."
+    "description": "Create flowcharts and mind maps by voice or text. Export PNG, JPG, PDF or logs. Flowcharts also export to Markdown as a Mermaid code block or to an editable draw.io file."
   }
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "流程梳理智能体",
-    "description": "在独立工作区对话梳理流程，可将当前层导出为 PNG、JPG 或 PDF，也可导出会话和诊断日志。"
+    "description": "通过口述或打字梳理流程图和脑图，可导出 PNG、JPG、PDF、会话和诊断日志。流程图还可导出 MD（Mermaid）和可编辑的 draw.io 文件。"
   }
 }
