@@ -1,6 +1,6 @@
 {
   "name": "@colinap/dsh-scene-flow-agent",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -9,7 +9,7 @@
   },
   "private": true,
   "type": "module",
-  "description": "在独立工作区对话梳理流程，导出当前层流程图、会话记录和诊断日志。",
+  "description": "通过口述或打字梳理流程图和脑图，导出图片、PDF 和会话记录，流程图还可导出可编辑的 draw.io 文件，或保存为 Markdown 中的 Mermaid 代码块。",
   "main": "./index.mjs",
   "exports": {
     ".": "./index.mjs",
@@ -23,22 +23,25 @@
     "shared/*.mjs",
     "client/diagram/*.mjs",
     "client/diagram/vendor/*.mjs",
-    "client/diagram/vendor/LICENSE",
-    "client/diagram/vendor/NOTICE.md",
     "client.js",
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json",
     "vendor/LICENSE",
+    "vendor/MARKMAP-LICENSES.txt",
     "vendor/NOTICE.md",
     "README.md",
+    "client/diagram/vendor/LICENSE",
+    "client/diagram/vendor/NOTICE.md",
     "LICENSE",
     "NOTICE"
   ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml",
-      "platforms": ["darwin"]
+      "platforms": [
+        "darwin"
+      ]
     },
     "client": {
       "platform": "web",
@@ -48,5 +51,9 @@
         "@deepseek-ai/dsh-client-ui-sidebar"
       ]
     }
+  },
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.3.0-rc.1"
   }
 }

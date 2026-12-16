@@ -12,3 +12,8 @@ Their licenses and additional bundled notices are in windows/pdf-runtime/
 (server/pdf-runtime/ in the installed Windows package).
 
 DeepSeek Harness is a separate host application.
+
+The offline mind-map layout includes Markmap, d3-flextree and d3-hierarchy.
+See agent-plugin/vendor/MARKMAP-LICENSES.txt and the bundled source.
+The theme CSS includes Tabler icons under the MIT License. The original
+copyright and license are included in the CSS and compiled client.
