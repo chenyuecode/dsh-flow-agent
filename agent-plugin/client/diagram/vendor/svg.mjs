@@ -52,7 +52,7 @@ const SHAPE_NAMES = [
 /** Arrowhead length at stroke width 1.5; scales with the line's width. */
 const ARROW_LENGTH = 9
 
-function escapeXml(value) {
+export function escapeXml(value) {
   return String(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -361,7 +361,8 @@ function edgeLabelElement(label, theme, edge, nativePdf) {
 
 function edgeIdentity(edge) {
   const base = ` data-from="${escapeXml(edge.from)}" data-to="${escapeXml(edge.to)}"`
-  return edge.semanticKind ? `${base} data-kind="${escapeXml(edge.semanticKind)}"` : base
+  const role = edge.displayRole ? ` data-dsh-flow="${escapeXml(edge.displayRole)}"` : ''
+  return edge.semanticKind ? `${base} data-kind="${escapeXml(edge.semanticKind)}"${role}` : base
 }
 
 function legendElement(legend, theme) {
@@ -467,7 +468,8 @@ export function renderSvg(doc, geometry, options = {}) {
       ]
         .filter(Boolean)
         .join(' ')
-    const shape = `<g class="fc-node" data-node-id="${escapeXml(node.id)}" data-shape="${escapeXml(node.shape)}">${shapeElement(node.shape, node, paint)}${nodeTextElement(node, theme, options.nativePdf)}</g>`
+    const role = node.displayRole ? ` data-dsh-node="${escapeXml(node.displayRole)}"` : ''
+    const shape = `<g class="fc-node" data-node-id="${escapeXml(node.id)}" data-shape="${escapeXml(node.shape)}"${role}>${shapeElement(node.shape, node, paint)}${nodeTextElement(node, theme, options.nativePdf)}</g>`
     return shape
   })
   parts.push(`<g class="fc-nodes">${nodeParts.join('')}</g>`)
