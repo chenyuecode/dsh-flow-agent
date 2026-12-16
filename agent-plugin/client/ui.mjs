@@ -1,8 +1,15 @@
 import { createGraphCanvas, drawGraph } from './graph-canvas.mjs'
-import { createApi, createRequestId, diagnosticReport, downloadBlob, downloadText, maxTextLength, name, recoverSend, saveJournal, sendFields, sendNavigationTarget, workspaceJournal } from './api.mjs'
-import { diagramFilename, diagramImage } from './diagram-export.mjs'
+import { createSessionHistory } from './session-history.mjs'
+import { chatRows, describeChange } from './change-history.mjs'
+import { createCanvasActions } from './diagram-editor.mjs'
+import { createInlineEditor } from './inline-label.mjs'
+import { createMindMapCanvas } from './mind-map-canvas.mjs'
+import { currentMindTargetPath, mindEditImpact } from '../shared/mind-tree.mjs'
+import { createApi, createRequestId, diagnosticReport, downloadBlob, downloadText, matchesSend, maxTextLength, name, recoverSend, saveJournal, sendFields, sendNavigationTarget, workspaceJournal } from './api.mjs'
+import { flowDrawio } from './drawio.mjs'
+import { diagramFilename, diagramImage, flowMarkdown } from './diagram-export.mjs'
 import { audioBase64, audioError, Microphone, recordingLimitSeconds } from './audio.mjs'
-import { styles } from './style.mjs'
+import { useDshDisplay, useCanvasFullscreen } from './display.mjs'
 
 const panelId = 'scene-flow-agent'
 const emptyGraph = { title: '', nodes: [], edges: [] }
@@ -53,11 +60,11 @@ export function keepNewest(previous, next) {
   return !layout || layout === conversation.layout ? conversation : { ...conversation, layout }
 }
 
-export function mergeSessionSummary(sessions, { id, rootId, title, updatedAt }) {
+export function mergeSessionSummary(sessions, { id, rootId, title, updatedAt, diagramType }) {
   if (rootId && rootId !== id) return sessions
   const existing = sessions.find((session) => session.id === id)
   if (existing && updateTime(existing.updatedAt) > updateTime(updatedAt)) return sessions
-  return [{ id, title, updatedAt }, ...sessions.filter((session) => session.id !== id)]
+  return [{ id, title, updatedAt, ...(diagramType && { diagramType }) }, ...sessions.filter((session) => session.id !== id)]
     .sort((left, right) => updateTime(right.updatedAt) - updateTime(left.updatedAt))
 }
 
@@ -69,26 +76,48 @@ function withoutKey(values, key) {
 
 export function createUi(React) {
   const h = React.createElement
+  function DshProgress({ label, completed, total }) {
+    const measured = Number.isSafeInteger(total) && total > 0 &&
+      Number.isSafeInteger(completed) && completed >= 0 && completed <= total
+    const percent = measured ? Math.floor(completed / total * 100) : null
+    const value = measured ? completed + ' / ' + total + ' · ' + percent + '%' : ''
+    return h('div', { 'data-dsh-part': 'progress', 'data-measured': String(measured) },
+      h('div', { 'data-dsh-part': 'meta' }, h('span', null, label), measured && h('span', null, value)),
+      h('div', { role: 'progressbar', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100,
+        ...(measured && { 'aria-valuenow': percent, 'aria-valuetext': value }) },
+        h('span', { style: measured ? { width: percent + '%' } : undefined })))
+  }
+
+  const DisplayControls = React.createContext?.(null)
   const keyboardPlatform = globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || ''
   const sendShortcut = /mac|iphone|ipad/i.test(keyboardPlatform) ? '⌘ Enter 发送' : 'Ctrl + Enter 发送'
   const { useEffect, useLayoutEffect, useMemo, useRef, useState } = React
   const glyphs = {
     flow: 'M9 2.5h6v5H9z M12 7.5v4m-6.5 4v-4h13v4 M2.5 15.5h6v5h-6z M15.5 15.5h6v5h-6z',
+    pencil: 'm4 16-1 5 5-1L20 8l-4-4z M13 7l4 4',
     chat: 'M4 5h16v12H9l-5 4z M8 10h8m-8 3h5',
     plus: 'M12 5v14M5 12h14',
+    mind: 'M9 9h6v6H9z M15 11l3-5h4 M15 13l3 5h4 M9 12H6l-3-5H1 M6 12l-3 5H1',
+    chevron: 'm9 5 7 7-7 7',
     tune: 'M4 7h6m4 0h6M4 17h10m4 0h2 M10 4v6m4 4v6',
     download: 'M12 3v11m-4-4 4 4 4-4M5 15v5h14v-5',
     mic: 'M9 6a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0z M5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6',
     stop: 'M7 7h10v10H7z',
-    send: 'M4 12 20 4l-5 16-4-7z M11 13l9-9',
+    history: 'M12 2a10 10 0 1 0 .01 0M12 6v6l4 2',
     close: 'm6 6 12 12M18 6 6 18',
     minus: 'M5 12h14',
     fit: 'M9 5H5v4m10-4h4v4M5 15v4h4m10-4v4h-4 M9 12h6',
+    expand: 'M9 3H3v6m0-6 7 7m5-7h6v6m0-6-7 7M3 15v6h6m-6 0 7-7m11 1v6h-6m6 0-7-7',
+    shrink: 'M3 9h6V3M3 3l6 6m6-6v6h6m0-6-6 6M3 15h6v6m-6 0 6-6m6 6v-6h6m0 6-6-6',
     back: 'm10 5-7 7 7 7M3 12h18',
     info: 'M12 10.5v5m0-8v.1 M12 2.7a9.3 9.3 0 1 0 0 18.6 9.3 9.3 0 0 0 0-18.6Z',
     drill: 'M3 3h6v6H3z M15 15h6v6h-6z M6 9v9h9 M13 4h7v7m0-7-7 7',
     list: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
-    move: 'M12 3v18M3 12h18m-15-3-3 3 3 3m12-6 3 3-3 3m-9-9 3-3 3 3m-6 12 3 3 3-3',
+    undo: 'M9 5 3 11l6 6M3 11h11c5 0 7 3 7 8',
+    reset: 'M3 10a9 9 0 1 1 2 8M3 4v6h6M12 8v4l3 2',
+    trash: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
+    connect: 'M3 4h5v5H3z M16 15h5v5h-5z M5.5 9v3h13v3',
+    parent: 'M4 19h7v-6h8M11 13V5m-4 4 4-4 4 4',
   }
 
   function Icon({ kind = 'flow', size = 17 } = {}) {
@@ -100,13 +129,24 @@ export function createUi(React) {
 
   function Button({ label, icon, iconOnly = false, className = '', children, type = 'button', ...props }) {
     return h('button', {
+      'data-dsh-role': className.includes('sfa-primary') ? 'primary' : 'secondary',
+      'data-icon-only': iconOnly || undefined,
       ...props, type, className: `sfa-button ${className}`,
       ...(iconOnly ? { 'aria-label': label, title: label } : {}),
     }, icon ? h(Icon, { kind: icon }) : null, iconOnly ? null : label, children)
   }
 
+  // Only the blank canvas owns the artwork. Editing, loading and failures keep the full column.
+  function EmptyCanvas({ title, loading, error, editing, children }) {
+    return h('div', { className: 'sfa-empty sfa-map-empty', 'data-dsh-part': 'empty',
+      'data-dsh-art': error || loading || editing ? 'off' : undefined },
+      h('h3', { role: error ? 'alert' : loading ? 'status' : undefined }, title),
+      error ? h('p', null, error) : !loading && children)
+  }
+
   function Dialog({ title, close, children, marker }) {
     const dialog = useRef(null)
+    const display = React.useContext(DisplayControls)
     useLayoutEffect(() => {
       const node = dialog.current
       if (!node.open) node.showModal()
@@ -117,6 +157,7 @@ export function createUi(React) {
       onCancel(event) { event.preventDefault(); close() }, ...marker,
     }, h('header', { className: 'sfa-dialog-head' },
       h('h2', { id: 'sfa-dialog-title' }, title),
+      display,
       h(Button, { label: '关闭', icon: 'close', iconOnly: true, onClick: close })),
     children)
   }
@@ -209,19 +250,47 @@ export function createUi(React) {
             !!busy || !efforts.length, (value) => setDraft({ ...draft, reasoningEffort: value }))),
         !catalog.providers.length ? h('p', { className: 'sfa-muted' }, '宿主暂时没有可用的模型。请在 DSH 配置提供方，再重新读取模型。') : null,
         provider?.error ? h('p', { className: 'sfa-error', role: 'alert' }, provider.error) : null,
-        model && !activeInfo && !status ? h('p', { className: 'sfa-muted', role: 'status' }, '正在读取模型能力…') : null,
-        status ? h('p', { className: status.error ? 'sfa-error' : 'sfa-success', role: status.error ? 'alert' : 'status' }, status.text) : null,
+        busy ? h(DshProgress, { label: busy === 'save' ? '正在保存模型设置…' : '正在读取模型目录…' })
+          : model && !activeInfo && !status ? h(DshProgress, { label: '正在读取模型能力…' }) : null,
+        status ? h('p', { className: status.error ? 'sfa-error' : 'sfa-success', 'data-dsh-state': status.error ? 'error' : 'success', role: status.error ? 'alert' : 'status' }, status.text) : null,
         h('div', { className: 'sfa-dialog-actions' },
           h(Button, { label: busy === 'refresh' ? '正在读取…' : '重新读取模型', onClick: reloadModels, disabled: !!busy }),
           h(Button, { label: busy === 'save' ? '正在保存…' : '保存模型设置', className: 'sfa-primary', disabled: !!busy || !dirty || !valid, type: 'submit' }))))
   }
 
-  const GraphCanvas = createGraphCanvas(React, { Button, Icon })
+  const SessionHistory = createSessionHistory(React, { Button, Dialog })
+  const useCanvasActions = createCanvasActions(React, { Button })
+  const useInlineEditor = createInlineEditor(React, { Button })
+  const GraphCanvas = createGraphCanvas(React, { Button, Icon, EmptyCanvas })
+  const MindMapCanvas = createMindMapCanvas(React, { Button, Icon, EmptyCanvas })
 
-  function ChatLog({ session, queued, loading, onReuse, layer, depth }) {
+  function ManualChanges({ turns, mind, undoable, onUndo, disabled }) {
+    const [expanded, setExpanded] = useState(false)
+    const latest = turns.at(-1)
+    const multiple = turns.length > 1
+    const undo = mind && undoable && turns.find(turn => turn.id === undoable)
+    const caption = multiple ? `手动编辑 ${turns.length} 次` : '手动编辑'
+    return h('section', { className: 'sfa-turn sfa-edits', 'data-manual-edits': turns.length },
+      h('header', null,
+        multiple ? h('button', { type: 'button', className: 'sfa-change-toggle', 'aria-expanded': expanded,
+          onClick: () => setExpanded(!expanded), title: expanded ? '收起修改记录' : '展开修改记录' },
+          h(Icon, {kind:'pencil'}), caption, h(Icon, { kind: 'chevron', size: 14 }))
+          : h('span', { className: 'sfa-change-caption' }, h(Icon, {kind:'pencil'}), caption),
+        h('span', null, `第 ${latest.afterRevision} 版`),
+        undo ? h(Button, { label: '撤销本轮', disabled, title: `撤销第 ${undo.afterRevision} 版的改动`,
+          onClick: () => onUndo(undo.id) }) : null),
+      expanded ? h('ol', null, turns.map(turn => h('li', {
+        key: turn.id, 'data-flow-turn-id': turn.id, 'data-flow-turn-status': turn.status,
+      }, h('small', null, `第 ${turn.afterRevision} 版`, turn.time ? ' · ' + timeLabel(turn.time) : '', turn.undoneAtRevision ? ' · 已撤销' : ''),
+      h('span', null, describeChange(turn, mind)))))
+        : h('p', { 'data-flow-turn-id': latest.id, 'data-flow-turn-status': latest.status }, describeChange(latest, mind)))
+  }
+
+  function ChatLog({ session, queued, loading, onReuse, onUndo, undoDisabled, layer, depth, project }) {
     const list = useRef(null)
     const restored = useRef(false)
     const turns = session?.turns ?? []
+    const mind = session?.diagramType === 'mindmap'
     const queuedTurn = queued && !turns.some((turn) =>
       turn.id === queued.requestId && (turn.sourceId ?? session?.id) === session?.id)
       ? { id: queued.requestId, text: queued.text, status: queued.unconfirmed ? 'unconfirmed' : 'running' } : null
@@ -231,7 +300,7 @@ export function createUi(React) {
       if (layer.chatFollow !== false) element.scrollTop = element.scrollHeight
       else if (!restored.current) element.scrollTop = layer.chatY || 0
       restored.current = true
-    }, [session, queued?.requestId, layer])
+    }, [session, queued?.requestId, layer, project])
     return h('div', {
       className: 'sfa-messages', ref: list, role: 'log', 'aria-label': '会话记录',
       onScroll() {
@@ -242,22 +311,32 @@ export function createUi(React) {
     },
     !turns.length && !queuedTurn ? h('div', { className: 'sfa-empty sfa-chat-empty' },
       h('span', { className: 'sfa-empty-icon' }, h(Icon, { kind: 'chat', size: 24 })),
-      h('h3', null, loading ? '正在读取会话…' : depth ? '描述这个节点的内部步骤' : '描述你要梳理的流程'),
-      depth ? null : h('p', null, '可以从谁发起、谁处理开始，再补充通过、退回或其他分支。')) : null,
-    [...turns, ...(queuedTurn ? [queuedTurn] : [])].map((turn) => h('div', { className: 'sfa-turn', key: JSON.stringify([turn.sourceId ?? session?.id, turn.id]), 'data-flow-turn-id': turn.id, 'data-flow-turn-status': turn.status },
+      loading ? h(DshProgress, { label: '正在读取会话…' }) : h('h3', null, mind ? '这张脑图想梳理什么？' : depth ? '描述这个节点的内部步骤' : '描述你要梳理的流程'),
+      depth ? null : h('p', null, mind ? '例如“以项目交底为中心，分成人员、资料和现场准备”。' : '可以从谁发起、谁处理开始，再补充通过、退回或其他分支。')) : null,
+    chatRows(queuedTurn ? [...turns, queuedTurn] : turns).map(({ turn, changes }) => changes
+      ? h(ManualChanges, { key: 'manual-' + changes[0].id, turns: changes, mind, onUndo, disabled: undoDisabled, undoable: session.undoableTurnId })
+      : h('div', { className: 'sfa-turn', key: JSON.stringify([turn.sourceId ?? session?.id, turn.id]), 'data-flow-turn-id': turn.id, 'data-flow-turn-status': turn.status },
       h('article', { className: 'sfa-message sfa-user' },
         h('header', null, h('span', null, '你'), turn.time ? h('time', { dateTime: turn.time }, timeLabel(turn.time)) : null),
+        turn.targetTopic?.path ? h('div', { className: 'sfa-turn-target' }, turn.targetTopic.path.join(' › ')) : null,
         h('div', { className: 'sfa-message-text' }, turn.text)),
       h('article', { className: 'sfa-message sfa-assistant' },
         h('header', null, h('span', null, '流程梳理智能体'),
-          turn.afterRevision > turn.beforeRevision ? h('span', { className: 'sfa-message-revision' }, `流程图更新到第 ${turn.afterRevision} 版`) : null),
-        turn.status === 'running' ? h('p', { className: 'sfa-muted' }, '正在梳理…') : null,
-        turn.status === 'queued' ? h('p', { className: 'sfa-muted' }, '已经收到，等待处理。') : null,
-        turn.status === 'unconfirmed' ? h('p', { className: 'sfa-attention' }, '发送结果待核对。') : null,
-        turn.reply ? h('div', { className: turn.questions?.length ? 'sfa-message-text sfa-attention' : 'sfa-message-text' }, turn.reply) : null,
+          turn.afterRevision > turn.beforeRevision ? h('span', { className: 'sfa-message-revision' }, `${mind ? '脑图' : '流程图'}更新到第 ${turn.afterRevision} 版`) : null),
+        turn.status === 'running' ? h(DshProgress, { label: mind ? '正在梳理脑图…' : '正在梳理流程图…' }) : null,
+        turn.status === 'queued' ? h(DshProgress, { label: '已经收到，等待处理。' }) : null,
+        turn.status === 'unconfirmed' ? h('p', { className: 'sfa-attention', 'data-dsh-state': 'attention' }, '发送结果待核对。') : null,
+        turn.reply ? h('div', { className: 'sfa-message-text',
+          'data-dsh-state': turn.status === 'error' ? 'error' : turn.questions?.length ? 'attention' : undefined,
+        }, turn.reply) : null,
+        mind && turn.edits?.length && !turn.undoOf ? h('div', { className: 'sfa-mind-impact' },
+          h('span', null, mindEditImpact(turn.edits.at(-1)).text),
+          turn.undoneAtRevision ? h('span', null, '已撤销') : session.undoableTurnId === turn.id
+            ? h(Button, { label: '撤销本轮', disabled: undoDisabled, onClick: () => onUndo(turn.id) }) : null) : null,
         !turn.reply && turn.questions?.length ? h('ul', { className: 'sfa-attention' }, turn.questions.map((value, index) => h('li', { key: index }, value))) : null,
-        turn.status === 'error' ? h('div', { className: 'sfa-turn-error' },
-          turn.errors?.length ? h('p', null, turn.errors.join(' · ')) : null,
+        turn.model?.retryReason && turn.status === 'completed' ? h('p',{className:'sfa-muted'},turn.model.retryReason==='TRANSPORT'?'连接恢复后已完成。':'已重新校验生成结果。') : null,
+        turn.status === 'error' ? h('div', { className: 'sfa-turn-error', 'data-dsh-state': 'error' },
+          turn.errors?.length && turn.errors.join(' · ')!==turn.reply ? h('p', null, turn.errors.join(' · ')) : null,
           h(Button, { label: '复制到输入框', onClick: () => onReuse(turn.text) })) : null))))
   }
 
@@ -267,7 +346,11 @@ export function createUi(React) {
     const task = useRef(null)
     useEffect(() => () => task.current?.abort(), [])
     const trail = session?.trail ?? []
-    const graphTitle = session?.graph?.title || session?.title || '流程图'
+    const mind = session?.diagramType === 'mindmap'
+    const figureName = mind ? '脑图' : '流程图'
+    const formats = [['png', 'PNG（透明背景）'], ['jpg', 'JPG（白色背景）'], ['pdf', 'PDF']]
+    if (!mind) formats.push(['md', 'MD（流程代码块）'], ['drawio', 'draw.io（可编辑）'])
+    const graphTitle = session?.graph?.title || session?.title || figureName
     const scope = trail.slice(1).map(item => item.label).join(' › ')
     const fileTitle = scope && scope !== graphTitle ? `${scope}-${graphTitle}` : graphTitle
     const layoutMessage = layoutOperation?.pending ? '正在保存当前布局…' :
@@ -281,7 +364,11 @@ export function createUi(React) {
       setStatus(null)
       try {
         let blob
-        if (format === 'pdf') {
+        if (format === 'drawio') {
+          blob = new Blob([flowDrawio(session.graph, drawing.chart.geometry)], { type: 'application/xml;charset=utf-8' })
+        } else if (format === 'md') {
+          blob = new Blob([flowMarkdown(session.graph)], { type: 'text/markdown;charset=utf-8' })
+        } else if (format === 'pdf') {
           const value = await api.request('exportDiagramPdf', {
             sessionId: session.id, revision: session.revision, layoutRevision: session.layout?.revision ?? 0, widths: drawing.widths,
           }, AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]))
@@ -296,9 +383,11 @@ export function createUi(React) {
         setStatus({ text: `已发起下载「${filename}」。` })
       } catch (error) {
         if (controller.signal.aborted) return
-        if (error.code === 'STALE_DIAGRAM') {
+        if (format === 'drawio') {
+          setStatus({ error: true, text: '无法导出 draw.io 文件，请检查节点、连线和布局后重试。' })
+        } else if (error.code === 'STALE_DIAGRAM') {
           reload()
-          setStatus({ error: true, text: '流程图或布局已更新，请核对当前图后再次导出。' })
+          setStatus({ error: true, text: `${figureName}或布局已更新，请核对当前图后再次导出。` })
         } else {
           setStatus({ error: true, text: `未能导出 ${format.toUpperCase()}，请重试。` })
         }
@@ -346,25 +435,29 @@ export function createUi(React) {
     return h(Dialog, { title: '导出', close, marker: { 'data-flow-export': '' } },
       h('div', { className: 'sfa-dialog-body' },
         h('section', { className: 'sfa-export-group', 'aria-labelledby': 'sfa-export-graph' },
-          h('h3', { id: 'sfa-export-graph' }, '当前层流程图'),
+          h('h3', { id: 'sfa-export-graph' }, mind ? '完整脑图' : '当前层流程图'),
           h('p', { className: 'sfa-muted' }, layoutMessage || (drawing.chart
             ? `${scope ? scope + ' · ' : ''}${graphTitle} · 第 ${session.revision} 版`
-            : drawing.failed ? '当前流程图暂时无法绘制。' : '当前层还没有流程图。')),
+            : drawing.failed ? `当前${figureName}暂时无法绘制。` : `当前层还没有${figureName}。`)),
           h('div', { className: 'sfa-export-options' },
-            ...[['png', 'PNG（透明背景）'], ['jpg', 'JPG（白色背景）'], ['pdf', 'PDF']].map(([format, label]) =>
-              h(Button, { key: format, label, disabled: diagramDisabled, onClick: () => exportGraph(format) })))),
+            ...formats.map(([format, label]) =>
+              h(Button, { key: format, label, disabled: diagramDisabled, onClick: () => exportGraph(format) }))),
+          !mind && h('p', { className: 'sfa-muted' }, '导出的是独立副本，在 draw.io 中的修改不会同步到 DSH。')),
         h('section', { className: 'sfa-export-group', 'aria-labelledby': 'sfa-export-logs' },
           h('h3', { id: 'sfa-export-logs' }, '会话日志'),
           h('div', { className: 'sfa-export-options' },
             h(Button, { label: '导出会话 Markdown', icon: 'download', onClick: () => exportLog('conversation'), disabled: !!busy || !sessionId }),
             h(Button, { label: '导出诊断 JSON', icon: 'download', onClick: () => exportLog('diagnostics'), disabled: !!busy }))),
         status ? h('p', { className: status.error ? 'sfa-error' : status.partial ? 'sfa-attention' : 'sfa-success',
+          'data-dsh-state': status.error ? 'error' : status.partial ? 'attention' : 'success',
           role: status.error ? 'alert' : 'status' }, status.text)
-          : busy ? h('p', { className: 'sfa-muted', role: 'status' }, '正在生成文件…') : null))
+          : busy ? h(DshProgress, { label: '正在生成文件…' }) : null))
   }
 
   function Root() {
-    const api = useMemo(() => createApi(), [])
+    const display = useDshDisplay(React, panelId)
+    const project = display.rootProps['data-dsh-mode'] === 'project'
+    const api = useMemo(() => ({ ...createApi(), reactVersion: React.version }), [])
     const [initial] = useState(workspaceJournal)
     const journal = useRef(initial)
     const mounted = useRef(false)
@@ -377,6 +470,13 @@ export function createUi(React) {
     const visit = useRef(0)
     const navigationFocus = useRef(null)
     const workspace = useRef(null)
+    const fullscreen = useCanvasFullscreen(React, workspace)
+    const fullscreenButton = h(React.Fragment, null, fullscreen.mode && display.controls, h(Button, {
+      label: fullscreen.mode ? '退出全屏' : '全屏',
+      icon: fullscreen.mode ? 'shrink' : 'expand',
+      title: fullscreen.mode ? '退出全屏（Esc）' : '全屏显示画布',
+      'data-canvas-expand': '', 'aria-pressed': !!fullscreen.mode, onClick: fullscreen.toggle,
+    }))
     const microphone = useRef(null)
     const composing = useRef(null)
     const deferredVoice = useRef([])
@@ -394,15 +494,25 @@ export function createUi(React) {
     const [speech, setSpeech] = useState(undefined)
     const [making, setMaking] = useState(false)
     const [modal, setModal] = useState('')
+    const hiddenRoots = useRef(new Set())
     const modalRef = useRef('')
     modalRef.current = modal
     const [voicePhase, setVoicePhase] = useState('')
     const [voiceFeedback, setVoiceFeedback] = useState({})
+    const undoRequest = useRef(null)
+    const [undoing, setUndoing] = useState('')
 
     const session = details[selected]
     const graph = session?.graph || emptyGraph
     const positions = session?.layout?.positions
-    const drawing = useMemo(() => drawGraph(graph, positions), [graph, positions])
+    const connections = session?.layout?.connections
+    const diagramType = session?.diagramType ?? 'flow'
+    const mind = diagramType === 'mindmap'
+    const branches = session?.mindBranches
+    const drawing = useMemo(() => drawGraph(graph, positions, diagramType, undefined, branches, false, connections), [graph, positions, diagramType, branches, connections])
+    // Projection uses measured display glyphs. Exports always retain the canonical layout.
+    const screen = useMemo(() => project ? drawGraph(graph, positions, diagramType, undefined, branches, true, connections) : drawing,
+      [project, graph, positions, diagramType, branches, drawing, connections])
     const queued = view.pending[selected]
     const draft = view.drafts[selected] || ''
     const issue = issues[selected]
@@ -415,7 +525,7 @@ export function createUi(React) {
     const durationLimit = Number.isFinite(speech?.maxDurationSeconds) && speech.maxDurationSeconds > 0
       ? Math.min(speech.maxDurationSeconds, recordingLimitSeconds) : recordingLimitSeconds
     const hostBusy = hasPendingTurn(session)
-    const busy = !!queued || hostBusy
+    const busy = !!queued || hostBusy || (!!undoing && undoing === selected)
     const loading = service === 'loading' || !!(selected && !session && !issue)
     const rootId = session?.rootId || view.currentRootId || selected
     const trail = session?.trail?.length ? session.trail : selected ? [{ id: rootId, label: '主流程' }] : []
@@ -426,6 +536,21 @@ export function createUi(React) {
     if (!reading.current.has(selected)) reading.current.set(selected, {})
     const layer = reading.current.get(selected)
     const selectedModel = modelName(settings, catalog)
+    const picked = mind ? view.mindTargets?.[selected] : undefined
+    const pickedPath = useMemo(() => currentMindTargetPath(session, picked), [session, picked])
+    const invalidTarget = !!picked && !pickedPath
+    const latestMindEdit = mind ? session.turns.findLast(turn => turn.edits?.length)?.edits.at(-1) : null
+    const layoutOp = layoutOperations[selected]
+    const layoutUnsettled = !!(layoutOp?.pending || layoutOp?.transaction || layoutOp?.reload)
+    const canEdit = service === 'ready' && !!session && !busy && !ownVoiceBusy && !making && !modal
+      && !nodeOperation?.opening && !layoutUnsettled
+    const labelEdit = useInlineEditor({
+      session, enabled: canEdit, save: saveManualEdit, reload: () => loadSession(selected, true),
+    })
+    const actions = useCanvasActions({session, save:saveManualEdit, reload:()=>loadSession(selected,true),
+      updateLayout, enabled:canEdit && !labelEdit.active})
+    const inline = actions.active ? { ...labelEdit, active:true, enabled:false } : labelEdit
+    const graphUnsettled = inline.active || layoutUnsettled
 
     function updateJournal(change) {
       const next = change(journal.current)
@@ -433,6 +558,40 @@ export function createUi(React) {
       journal.current = next
       saveJournal(next)
       if (mounted.current) setView(next)
+    }
+
+    function selectTopic(id) {
+      updateJournal(current => ({ ...current, mindTargets: id
+        ? { ...current.mindTargets, [selected]: { id, revision: session.revision } }
+        : withoutKey(current.mindTargets ?? {}, selected) }))
+      composer.current?.focus({ preventScroll: true })
+    }
+
+    useEffect(() => {
+      if (!invalidTarget || draft || busy || ownVoiceBusy) return
+      updateJournal(current => current.mindTargets?.[selected] === picked
+        ? { ...current, mindTargets: withoutKey(current.mindTargets, selected) } : current)
+    }, [invalidTarget, draft, busy, ownVoiceBusy, picked, selected])
+
+    async function undoMindTurn(turnId) {
+      if (undoRequest.current || busy || !mind || session.undoableTurnId !== turnId) return
+      const id = session.id
+      const request = { sessionId: id, requestId: createRequestId(), turnId, expectedRevision: session.revision }
+      undoRequest.current = request
+      setUndoing(id)
+      setIssue(id, '')
+      try {
+        const result = await api.request('undoMindTurn', request)
+        cacheSession(result.session)
+      } catch (error) {
+        const latest = await loadSession(id, true)
+        if (!latest?.turns.some(turn => turn.id === request.requestId && turn.undoOf === turnId)) {
+          setIssue(id, error.message || '未能撤销，请重试。')
+        }
+      } finally {
+        undoRequest.current = null
+        if (mounted.current) setUndoing('')
+      }
     }
 
     function setDraft(id, text) {
@@ -464,12 +623,29 @@ export function createUi(React) {
     }
 
     function cacheSession(next) {
-      if (!mounted.current || !next) return
+      if (!mounted.current || !next || hiddenRoots.current.has(next.rootId || next.id)) return
       setDetails((before) => {
         const winner = keepNewest(before[next.id], next)
         return winner === before[next.id] ? before : { ...before, [next.id]: winner }
       })
       setSessions((before) => mergeSessionSummary(before, next))
+    }
+
+    function applyHistory(result) {
+      ++bootSequence.current
+      const available = result.sessions.filter(item => item.status === 'active')
+      hiddenRoots.current = new Set(result.sessions.filter(item => item.status !== 'active').map(item=>item.id))
+      setSessions(available)
+      const root = journal.current.currentRootId || journal.current.currentId
+      if (root && hiddenRoots.current.has(root)) selectSession(result.currentId || available[0]?.id || '')
+      else if (!root && available.length) selectSession(result.currentId || available[0].id)
+    }
+
+    async function saveManualEdit(transaction) {
+      const result = await api.request('editDiagram',transaction,AbortSignal.timeout(10000))
+      if (!result.session || result.session.id !== transaction.sessionId) throw new Error('尚未确认这次保存。')
+      cacheSession(result.session)
+      return result.session
     }
 
     function cancelVoice() {
@@ -526,7 +702,8 @@ export function createUi(React) {
           return
         }
       }
-      workspace.current.querySelector('[aria-current="page"]')?.focus({ preventScroll: true })
+      const heading = workspace.current.querySelector('.sfa-trail:not([hidden]) [aria-current="page"], .sfa-chat h2')
+      heading?.focus({ preventScroll: true })
     }, [selected, session])
 
     async function bootstrap() {
@@ -550,6 +727,7 @@ export function createUi(React) {
         setSettings(data.settings || emptySettings)
         setCatalog(data.catalog?.providers ? data.catalog : none)
         setSpeech(data.speech)
+        for (const item of available) hiddenRoots.current.delete(item.id)
         setSessions(available)
         if (startVisit === visit.current) {
           if (restored) {
@@ -574,7 +752,7 @@ export function createUi(React) {
 
     async function openSubflow(node) {
       const id = selected
-      if (!session || service !== 'ready' || openings.current.has(id)) return
+      if (!session || service !== 'ready' || openings.current.has(id) || inline.active) return
       const startVisit = visit.current
       openings.current.add(id)
       setNodeOperations((before) => ({ ...before, [id]: { opening: node.id } }))
@@ -620,7 +798,7 @@ export function createUi(React) {
       } catch (error) {
         if (error.status === 409 || error.status === 410) {
           const latest = await loadSession(id, true)
-          setLayoutOperation(id, latest ? { error: '这层流程图已更新，请在最新布局上重试。' }
+          setLayoutOperation(id, latest ? { error: '图已更新，请在最新布局上重试。' }
             : { error: '暂时无法读取这层的最新布局。', reload: true })
         } else if (!error.status || error.code === 'invalid-response' || error.status >= 500 || [408, 429].includes(error.status)) {
           setLayoutOperation(id, { error: '暂时无法确认布局是否保存，重试将核对同一次操作。', transaction })
@@ -633,7 +811,7 @@ export function createUi(React) {
     }
 
     function updateLayout(fields) {
-      if (!session || service !== 'ready' || layingOut.current.has(selected)
+      if (!session || service !== 'ready' || busy || labelEdit.active || (actions.active && fields.operation !== 'connect') || layingOut.current.has(selected)
         || layoutOperations[selected]?.transaction || layoutOperations[selected]?.reload) return false
       void performLayout(selected, { ...fields, sessionId: selected, requestId: createRequestId() })
       return true
@@ -664,7 +842,7 @@ export function createUi(React) {
         cacheSession(latest)
         const transaction = journal.current.pending[id]
         if (transaction) {
-          const found = latest.turns.find((turn) => turn.id === transaction.requestId && (turn.sourceId ?? id) === id)
+          const found = latest.turns.find(turn => matchesSend(turn, id, transaction))
           if (found && !turnPending(found.status)) {
             acknowledge(id, transaction)
             setIssue(id, '')
@@ -675,6 +853,8 @@ export function createUi(React) {
         const current = journal.current
         if (error.code === 'SUBFLOW_ARCHIVED' && current.currentId === id && current.currentRootId && current.currentRootId !== id) {
           selectSession(current.currentRootId, current.currentRootId, {})
+        } else if (error.code === 'SESSION_INACTIVE' && current.currentId === id) {
+          void bootstrap().catch(()=>{})
         } else if (!silent) {
           setIssue(id, error.name === 'TimeoutError' ? '读取会话超时，请重试。' : error.message)
         }
@@ -701,18 +881,19 @@ export function createUi(React) {
         cacheSession(result.session)
         const pending = journal.current.pending[id]
         const routed = result.session.id !== id
-        const accepted = result.session.turns.some((turn) =>
-          turn.id === transaction.requestId && (turn.sourceId ?? id) === id && (routed || !turnPending(turn.status)))
+        const accepted = result.session.turns.some(turn => matchesSend(turn, id, transaction) && (routed || !turnPending(turn.status)))
         if (pending?.requestId !== transaction.requestId) return
         const target = sendNavigationTarget(result, pending, id, journal.current.currentId, startVisit, visit.current)
         if (accepted) acknowledge(id, transaction)
         if (target) selectSession(target, result.session.rootId || id, modalRef.current ? null : { composer: true })
       } catch (error) {
         if (!mounted.current || journal.current.pending[id]?.requestId !== transaction.requestId) return
-        if (error.status >= 400 && error.status < 500 && ![408, 409, 429].includes(error.status)) {
+        if (error.code === 'MIND_TARGET_CHANGED' || error.code === 'REQUEST_ID_CONFLICT'
+          || error.status >= 400 && error.status < 500 && ![408, 409, 429].includes(error.status)) {
           acknowledge(id, transaction)
           appendDraft(id, transaction.text)
           setIssue(id, error.message)
+          if (error.code === 'MIND_TARGET_CHANGED') void loadSession(id, true)
         } else {
           setIssue(id, '暂时无法确认发送结果。可按原请求重新核对。', true)
         }
@@ -773,7 +954,7 @@ export function createUi(React) {
       return () => { controller.abort(); clearTimeout(timer) }
     }, [speechPreparing, service, api])
 
-    async function createSession(transferringDraft = false) {
+    async function createSession(transferringDraft = false, type = 'flow') {
       if (creating.current) return null
       const before = journal.current.currentId
       const startVisit = visit.current
@@ -781,7 +962,7 @@ export function createUi(React) {
       setMaking(true)
       setIssue(before, '')
       try {
-        const value = await api.request('newSession')
+        const value = await api.request('newSession', { diagramType: type })
         if (!mounted.current) return null
         cacheSession(value.session)
         if (transferringDraft) {
@@ -806,9 +987,10 @@ export function createUi(React) {
 
     async function send(event) {
       event?.preventDefault()
+      if (graphUnsettled) return
       let id = journal.current.currentId
       if (composing.current === id || creating.current || microphone.current?.id === id || service !== 'ready'
-        || (id && !details[id])) return
+        || undoRequest.current?.sessionId === id || (id && !details[id])) return
       const text = journal.current.drafts[id] || ''
       if (!text.trim() || text.length > maxTextLength || journal.current.pending[id] || hasPendingTurn(details[id])) return
       if (!id) {
@@ -816,7 +998,9 @@ export function createUi(React) {
         if (!created) return
         id = created.id
       }
-      const transaction = { requestId: createRequestId(), text }
+      const targetTopic = details[id]?.diagramType === 'mindmap' ? journal.current.mindTargets?.[id] : undefined
+      if (targetTopic && !currentMindTargetPath(details[id], targetTopic)) return
+      const transaction = { requestId: createRequestId(), text, ...(targetTopic && { targetTopic }) }
       if (journal.current.currentId === id && journal.current.drafts[id] === text) {
         setVoiceFeedback((before) => before[id]?.error ? before : withoutKey(before, id))
       }
@@ -901,55 +1085,71 @@ export function createUi(React) {
     const queuedForLog = queued && issue?.recoverable ? { ...queued, unconfirmed: true } : queued
 
     return h('div', {
+      ...display.rootProps,
       className: 'sfa-root', 'data-scene-flow-agent': '', 'data-session-id': selected,
-      'data-root-id': rootId, 'data-flow-depth': depth,
+      'data-root-id': rootId, 'data-flow-depth': depth, 'data-diagram-type': diagramType,
       'data-revision': session?.revision ?? 0, 'data-service-state': service, 'data-speech-state': voicePhase || 'idle',
     },
-    h('style', { 'data-plugin': '@colinap/dsh-scene-flow-agent' }, styles),
-    h('div', { className: 'sfa-workspace', ref: workspace },
+    h('div', { className: 'sfa-workspace', ref: workspace, 'data-canvas-fullscreen': fullscreen.mode || undefined,
+      'data-mac-window': globalThis.location?.protocol === 'dsh-app:' && /mac/i.test(keyboardPlatform) || undefined },
       h('header', { className: 'sfa-topbar' },
         h('div', { className: 'sfa-brand' },
-          h('span', { className: 'sfa-brand-icon' }, h(Icon, { size: 22 })),
-          h('div', null, h('h1', null, name),
-            h('p', { 'data-flow-service': service }, h('i', { 'aria-hidden': true }), serviceLabel))),
+          h('span', { className: 'sfa-wordmark brand', 'aria-hidden': true },
+            h('svg', { viewBox:'0 0 68 30', fill:'currentColor' },
+              h('path',{d:'M2 22Q10 9 22 10C41 -8 48 10 66 22C48 16 42 -1 26 10Q29 11 31 13C17 10 11 18 2 22ZM1 28C14 25 22 17 34 16C46 16 53 24 67 27L67 28C51 27 45 21 34 20C24 20 14 28 1 29Z'})),
+            '丘山'),
+          h('h1', null, name)),
         h('div', { className: 'sfa-tools' },
-          h('div', { className: 'sfa-model-tool' },
-            h(Button, { label: '模型与思考深度', icon: 'tune', 'data-flow-model-open': '', onClick: () => setModal('model') }),
-            h('div', { className: 'sfa-current', 'data-flow-current-model': '', title: [settings.provider, selectedModel, settings.reasoningEffort].filter(Boolean).join(' / ') },
-              selectedModel || '尚未设置模型',
-              selectedModel ? h('span', null, settings.reasoningEffort ? effortName(settings.reasoningEffort) : '模型默认') : null)),
-          h(Button, { label: '导出', icon: 'download', 'aria-haspopup': 'dialog', 'data-flow-export-open': '', onClick: () => setModal('export') }))),
+          !fullscreen.mode && display.controls,
+          h(Button, { label:'历史对话', icon:'history', disabled:service !== 'ready' || making || !!voicePhase || inline.active, onClick:()=>setModal('history') }),
+          h(Button, { label: '模型设置', title: '模型与思考深度', icon: 'tune', 'data-flow-model-open': '', onClick: () => setModal('model') }),
+          h(Button, { label: '导出', title: '导出图表或日志', icon: 'download', 'aria-haspopup': 'dialog', 'data-flow-export-open': '', disabled: inline.active, onClick: () => setModal('export') }))),
       service === 'unavailable' ? h('aside', { className: 'sfa-offline', role: 'status' },
         h('span', null, '流程服务暂不可用，草稿仍可编辑。'),
         h(Button, { label: '重新连接', onClick() { setService('loading'); void bootstrap().catch(() => {}) } })) : null,
-      trail.length ? h('nav', { className: 'sfa-trail', 'aria-label': '流程层级', 'data-flow-trail': '' },
+      trail.length ? h('nav', { className: 'sfa-trail', 'aria-label': mind ? '脑图会话' : '流程层级', 'data-flow-trail': '', hidden: !depth },
         h('ol', null, trail.map(({ id, label }, index) => h('li', { key: id },
           index === trail.length - 1 ? h('span', { 'aria-current': 'page', tabIndex: -1, title: label }, label)
-            : h('button', { type: 'button', 'data-flow-ancestor': id, title: label, onClick: () => routeToAncestor(index) }, label)))),
+            : h('button', { type: 'button', 'data-flow-ancestor': id, title: label, disabled: inline.active, onClick: () => routeToAncestor(index) }, label)))),
         depth ? h(Button, { label: '返回上一级', icon: 'back', 'data-flow-subflow-back': '',
-          onClick: () => routeToAncestor(trail.length - 2) }) : null) : null,
+          disabled: inline.active, onClick: () => routeToAncestor(trail.length - 2) }) : null) : null,
       h('div', { className: 'sfa-split' },
         h('section', { className: 'sfa-pane sfa-chat', 'data-flow-chat': '', 'aria-label': '专属对话' },
           h('header', { className: 'sfa-pane-head' },
-            h('div', { className: 'sfa-pane-heading' }, h(Icon, { kind: 'chat', size: 18 }),
-              h('h2', { title: layerLabel }, selected ? `${layerLabel}对话` : '专属对话')),
-            h(Button, { label: making ? '正在新建…' : '新建会话', icon: 'plus', disabled: making || service !== 'ready', onClick: () => createSession() })),
+            h('div', { className: 'sfa-pane-heading' },
+              h('h2', { title: layerLabel, tabIndex: -1 }, selected ? `${layerLabel}对话` : '专属对话')),
+            h('div', { className: 'sfa-session-actions', role: 'group', 'aria-label': '新建会话' },
+              h(Button, { label: '新建流程图', icon: 'plus', disabled: inline.active || making || service !== 'ready', onClick: () => createSession() }),
+              h(Button, { label: '新建脑图', icon: 'mind', disabled: inline.active || making || service !== 'ready', onClick: () => createSession(false, 'mindmap') }))),
           h('div', { className: 'sfa-session-select' },
             h('label', { htmlFor: 'sfa-history' }, '会话'),
-            h('select', { id: 'sfa-history', 'aria-label': '切换历史会话', value: rootId, disabled: !sessions.length || making, onChange: (event) => selectSession(event.target.value) },
+            h('select', { id: 'sfa-history', 'aria-label': '切换历史会话', value: rootId, disabled: !sessions.length || making || inline.active, onChange: (event) => selectSession(event.target.value) },
               !rootId ? h('option', { value: '' }, '新会话') : null,
               rootId && !sessions.some(({ id }) => id === rootId) ? h('option', { value: rootId }, sessionTitle) : null,
-              sessions.map((item) => h('option', { key: item.id, value: item.id }, item.title || '新会话')))),
-          h(ChatLog, { key: selected, session, queued: queuedForLog, loading, onReuse: reuseTurn, layer, depth }),
+              sessions.map((item) => h('option', { key: item.id, value: item.id }, (item.diagramType === 'mindmap' ? '脑图 · ' : '') + (item.title || '新会话'))))),
+          h(ChatLog, { key: selected, session, queued: queuedForLog, loading, onReuse: reuseTurn, project,
+            onUndo: undoMindTurn, undoDisabled: graphUnsettled || busy || !!undoing || ownVoiceBusy || service !== 'ready', layer, depth }),
           h('form', { className: 'sfa-composer', onSubmit: send },
-            issue && service !== 'unavailable' ? h('div', { className: 'sfa-inline-status sfa-error', role: 'alert' },
+            h('div', { className: 'sfa-status-line' },
+              h('span', { 'data-flow-service': service, 'data-dsh-state': service === 'ready' ? 'success' : service === 'unavailable' ? 'error' : undefined },
+                h('i', { 'data-dsh-part':'dot', 'aria-hidden': true }), serviceLabel),
+              h('div', { className:'sfa-current', 'data-flow-current-model':'', title:[settings.provider,selectedModel,settings.reasoningEffort].filter(Boolean).join(' / ') },
+                selectedModel || '尚未设置模型',
+                selectedModel ? h('span', null, ' · ',settings.reasoningEffort ? effortName(settings.reasoningEffort) : '模型默认') : null)),
+            issue && service !== 'unavailable' ? h('div', { className: 'sfa-inline-status sfa-error', 'data-dsh-state':'error', role: 'alert' },
               h('span', null, issue.message),
               issue.recoverable && queued ? h(Button, { label: '重新核对发送', onClick: () => performSend(selected, queued, true) })
                 : selected && !session ? h(Button, { label: '重新读取会话', onClick() { setIssue(selected, ''); void loadSession(selected) } }) : null) : null,
-            h('label', { htmlFor: 'sfa-composer', className: 'sfa-sr' }, '输入流程描述'),
+            picked ? h('div', { id: 'sfa-mind-target-path', className: 'sfa-mind-target-path', 'data-mind-target-path': '', role: 'status' },
+              h(Icon, { kind: 'mind', size: 15 }),
+              h('span', { title: pickedPath?.join(' › ') }, pickedPath?.join(' › ') || '所选主题已移除，请重选或清除'),
+              h(Button, { label: '清除所选主题', iconOnly: true, icon: 'close', disabled: ownVoiceBusy || inline.active,
+                onClick: () => selectTopic(null) })) : null,
+            h('label', { htmlFor: 'sfa-composer', className: 'sfa-sr' }, mind ? '输入脑图描述' : '输入流程描述'),
             h('textarea', {
               key: selected, id: 'sfa-composer', ref: composer, 'data-flow-composer': '', rows: 3, value: draft,
-              placeholder: depth ? `继续补充「${layerLabel}」的步骤或条件…` : '描述流程步骤，或补充已有流程…',
+              'aria-describedby': picked ? 'sfa-mind-target-path' : undefined,
+              placeholder: pickedPath ? `给「${pickedPath.at(-1)}」补充内容…` : mind ? '描述中心主题，或指定要补充、移动的分支…' : depth ? `继续补充「${layerLabel}」的步骤或条件…` : '描述流程步骤，或补充已有流程…',
               onChange: (event) => setDraft(selected, event.target.value),
               onCompositionStart: () => { composing.current = selected },
               onCompositionEnd: () => {
@@ -957,6 +1157,12 @@ export function createUi(React) {
                 flushVoice(selected)
               },
               onKeyDown: (event) => {
+                if (event.key === 'F2' && inline.enabled && !event.nativeEvent.isComposing && composing.current !== selected) {
+                  const id = mind ? pickedPath && picked.id : layer.node
+                  const node = id && graph.nodes.find(n => n.id === id)
+                  if (node) { event.preventDefault(); inline.node(node) }
+                  return
+                }
                 if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey)
                     || composing.current === selected || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
                 event.preventDefault()
@@ -965,11 +1171,11 @@ export function createUi(React) {
             }),
             h('div', { className: 'sfa-compose-actions' },
               h(Button, { label: voiceLabel, icon: recording ? 'stop' : 'mic', className: recording ? 'sfa-recording' : '',
-                disabled: service !== 'ready' || !voiceAvailable || making || (!!voicePhase && !recording),
+                disabled: inline.active || service !== 'ready' || !voiceAvailable || making || (!!voicePhase && !recording),
                 onClick: recording ? stopVoice : startVoice }),
               h('span', { className: 'sfa-key-hint' }, sendShortcut),
-              h(Button, { label: '发送', icon: 'send', className: 'sfa-primary', type: 'submit',
-                disabled: service !== 'ready' || loading || busy || making || ownVoiceBusy || !draft.trim() || draft.length > maxTextLength })),
+              h(Button, { label: '发送', className: 'sfa-primary', type: 'submit', 'aria-busy': (!!queued && !issue?.recoverable) || hostBusy,
+                disabled: graphUnsettled || service !== 'ready' || loading || busy || making || ownVoiceBusy || invalidTarget || !draft.trim() || draft.length > maxTextLength })),
             draft.length > maxTextLength ? h('p', { className: 'sfa-inline-status sfa-error', role: 'status' }, '当前文字超过 30,000 字符，请缩短后发送。') : null,
             voicePhase && !ownVoiceBusy ? h('p', { className: 'sfa-inline-status sfa-muted', role: 'status' },
               `语音稿将保存在「${details[voiceOwner]?.trail?.at(-1)?.label || details[voiceOwner]?.title || '原会话'}」的草稿中。`) : null,
@@ -977,15 +1183,22 @@ export function createUi(React) {
               : speechPreparing ? h('p', { className: 'sfa-inline-status sfa-muted', role: 'status' }, '正在等待 DSH 语音识别就绪，可以继续输入文字。')
                 : !voiceAvailable ? h('p', { className: 'sfa-inline-status sfa-muted', role: 'status' }, '麦克风识别服务未启用，可以输入文字。')
                   : recording && ownVoiceBusy ? h('p', { className: 'sfa-inline-status sfa-recording-note', role: 'status' }, `录音中，最长 ${durationLimit} 秒。`) : null)),
-        h(GraphCanvas, { key: selected, graph, drawing, revision: session?.revision ?? 0, loading,
-          depth, label: layerLabel, layer, nodeDetails: session?.nodeDetails, subflowOpening: nodeOperation?.opening,
+        mind ? h(MindMapCanvas, { key: selected, graph, branches, drawing: screen, project, fullscreenButton, revision: session.revision, edit: latestMindEdit,
+          selectedId: pickedPath ? picked.id : null, onSelect: selectTopic, selectionLocked: ownVoiceBusy, loading, layer,
+          inline, actions, layout:session.layout,
+          layoutOperation:layoutOperations[selected], onUpdateLayout:updateLayout, onRetryLayout:retryLayout })
+        : h(GraphCanvas, { key: selected, graph, drawing: screen, project, fullscreenButton, revision: session?.revision ?? 0, loading,
+          inline, actions, depth, label: layerLabel, layer, nodeDetails: session?.nodeDetails, subflowOpening: nodeOperation?.opening,
           nodeError: nodeOperation?.error, onOpenSubflow: openSubflow, onSaveNote: saveNodeNote,
-          layout: session?.layout, layoutOperation: layoutOperations[selected], layoutAvailable: service === 'ready' && !!session,
+          layout: session?.layout, layoutOperation: layoutOp, layoutAvailable: service === 'ready' && !!session && !busy && !inline.active,
           onUpdateLayout: updateLayout, onRetryLayout: retryLayout,
           onReload: () => loadSession(selected, true) })),
+      modal && h(DisplayControls.Provider, { value: display.controls },
+      modal === 'history' ? h(SessionHistory,{api,currentId:rootId,onChange:applyHistory,close:()=>setModal(''),
+        onOpen:id=>{ hiddenRoots.current.delete(id); selectSession(id); setModal(''); void loadSession(id,true) }}) : null,
       modal === 'model' ? h(ModelSettings, { api, catalog, saved: settings, save: saveModel, refresh: bootstrap, close: () => setModal('') }) : null,
       modal === 'export' ? h(ExportDialog, { key: selected, api, session, sessionId: rootId, drawing,
-        layoutOperation: layoutOperations[selected], settings, reload: () => loadSession(selected, true), close: () => setModal('') }) : null))
+        layoutOperation: layoutOperations[selected], settings, reload: () => loadSession(selected, true), close: () => setModal('') }) : null)))
   }
 
   return {

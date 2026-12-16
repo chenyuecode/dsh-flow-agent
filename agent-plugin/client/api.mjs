@@ -5,7 +5,7 @@ export const version = packageInfo.version
 export const maxTextLength = 30000
 
 const servicePath = 'api/scene-flow-agent/request'
-const fallbackDrafts = { currentId: '', currentRootId: '', drafts: {}, pending: {} }
+const fallbackDrafts = { currentId: '', currentRootId: '', drafts: {}, pending: {}, mindTargets: {} }
 const storageKey = 'dsh.scene-flow-agent.workspace.v1'
 
 class ServiceError extends Error {
@@ -68,10 +68,16 @@ export function createApi(fetcher = globalThis.fetch.bind(globalThis)) {
   return { request, events }
 }
 
+export function matchesSend(turn, sessionId, transaction) {
+  return !turn.manual && !turn.undoOf && turn.id === transaction.requestId && (turn.sourceId ?? sessionId) === sessionId
+    && (turn.text === undefined || turn.text === transaction.text)
+    && turn.targetTopic?.id === transaction.targetTopic?.id && turn.targetTopic?.revision === transaction.targetTopic?.revision
+}
+
 export async function recoverSend(request, sessionId, transaction) {
   try {
     const value = await request('getSession', { sessionId })
-    const known = value.session.turns.find((turn) => turn.id === transaction.requestId && (turn.sourceId ?? sessionId) === sessionId)
+    const known = value.session.turns.find(turn => matchesSend(turn, sessionId, transaction))
     // A queued turn may still move to a child. Replay the idempotent
     // request so recovery can learn the same destination as the first send.
     if (known && known.status !== 'queued') return value
@@ -81,8 +87,8 @@ export async function recoverSend(request, sessionId, transaction) {
   return request('send', sendFields(sessionId, transaction))
 }
 
-export function sendFields(sessionId, { requestId, text }) {
-  return { sessionId, requestId, text }
+export function sendFields(sessionId, { requestId, text, targetTopic }) {
+  return { sessionId, requestId, text, ...(targetTopic && { targetTopic }) }
 }
 
 export function sendNavigationTarget(result, transaction, origin, selected, startVisit, currentVisit) {
@@ -99,6 +105,7 @@ export function workspaceJournal() {
       currentRootId: typeof value?.currentRootId === 'string' ? value.currentRootId : fallbackDrafts.currentRootId,
       drafts: value?.drafts ?? fallbackDrafts.drafts,
       pending: value?.pending ?? fallbackDrafts.pending,
+      mindTargets: value?.mindTargets ?? fallbackDrafts.mindTargets,
     }
   } catch {
     return { ...fallbackDrafts }
@@ -137,6 +144,7 @@ export function downloadBlob(filename, blob) {
 export function diagnosticReport(api, session, settings, failure, serviceContent) {
   const client = {
     version,
+    reactVersion: api.reactVersion ?? null,
     generatedAt: new Date().toISOString(),
     events: api.events.slice(),
   }
