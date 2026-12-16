@@ -19,15 +19,17 @@ for required in package/package.json package/index.mjs package/client.js package
   package/icon.svg package/locale/zh.json package/locale/en.json package/README.md package/LICENSE package/NOTICE \
   package/shared/graph.mjs package/shared/log.mjs package/vendor/LICENSE package/vendor/NOTICE.md \
   package/server/diagnostics.mjs package/server/model.mjs package/server/prompt.mjs \
-  package/server/service.mjs package/server/speech.mjs package/server/store.mjs \
+  package/server/service.mjs package/server/session-history.mjs package/server/speech.mjs package/server/store.mjs \
   package/server/node-input.mjs package/server/scopes.mjs package/server/layout-state.mjs \
-  package/shared/flow-layout-limits.mjs package/server/diagram-pdf.mjs package/server/pdf-renderer.mjs \
-  package/client/diagram/flow.mjs package/client/diagram/router.mjs \
+  package/shared/diagram-limits.mjs package/shared/flow-layout-limits.mjs package/server/diagram-pdf.mjs package/server/pdf-renderer.mjs \
+  package/client/diagram/flow.mjs package/client/diagram/router.mjs package/client/diagram/render.mjs \
+  package/client/diagram/mind-map.mjs package/client/diagram/vendor/markmap-layout.mjs \
+  package/shared/mind-tree.mjs package/server/mind-map.mjs package/server/mind-turn.mjs package/vendor/MARKMAP-LICENSES.txt \
   package/client/diagram/vendor/LICENSE package/client/diagram/vendor/NOTICE.md \
   package/client/diagram/vendor/metrics.mjs package/client/diagram/vendor/layout.mjs package/client/diagram/vendor/svg.mjs; do
   grep -Fxq "$required" "$work_dir/contents"
 done
-if grep -Ev '^package/(index\.mjs|client\.js|package\.json|cordis\.patch\.yml|icon\.svg|README\.md|LICENSE|NOTICE|(server|shared)/[^/]+\.mjs|client/diagram/(flow|router|vendor/(metrics|layout|svg))\.mjs|client/diagram/vendor/(LICENSE|NOTICE\.md)|locale/(en|zh)\.json|vendor/(LICENSE|NOTICE\.md))$' "$work_dir/contents"; then
+if grep -Ev '^package/(index\.mjs|client\.js|package\.json|cordis\.patch\.yml|icon\.svg|README\.md|NOTICE|LICENSE|client/diagram/vendor/(LICENSE|NOTICE\.md)|(server|shared)/[^/]+\.mjs|client/diagram/(flow|router|render|mind-map|vendor/(metrics|layout|svg|markmap-layout))\.mjs|locale/(en|zh)\.json|vendor/(LICENSE|NOTICE\.md|MARKMAP-LICENSES\.txt))$' "$work_dir/contents"; then
   printf '%s\n' '安装包包含交付清单以外的文件。' >&2
   exit 1
 fi
