@@ -2,6 +2,46 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { renderFlow } from '../agent-plugin/client/diagram/flow.mjs'
 
+test('MD is just one fenced Mermaid flowchart, preserving duplicate labels, forks, joins and returns', async () => {
+  const { flowMarkdown } = await import('../agent-plugin/client/diagram-export.mjs')
+  const graph = { title: '道具借用', nodes: [
+    { id: 'end', kind: 'decision', label: '齐全？' },
+    { id: '1-a', kind: 'step', label: '登记' },
+    { id: 'copy', kind: 'step', label: '登记' },
+    { id: 'isolated', kind: 'step', label: '待分配' },
+  ], edges: [
+    { from: 'end', to: '1-a', label: '齐全', kind: 'normal' },
+    { from: 'end', to: 'copy', label: '缺件', kind: 'exception' },
+    { from: 'end', to: 'copy', label: '损坏', kind: 'exception' },
+    { from: 'copy', to: '1-a', label: '', kind: 'normal' },
+    { from: '1-a', to: 'end', label: '重查', kind: 'return' },
+  ] }
+  const original = structuredClone(graph)
+  assert.equal(flowMarkdown(graph), [
+    '```mermaid', 'flowchart TD', '    accTitle: 道具借用',
+    '    N1{"齐全？"}', '    N2["登记"]', '    N3["登记"]', '    N4["待分配"]',
+    '    N1 -->|"齐全"| N2', '    N1 ==>|"缺件"| N3', '    N1 ==>|"损坏"| N3',
+    '    N3 --> N2', '    N2 -.->|"重查"| N1', '```', '',
+  ].join('\n'))
+  assert.deepEqual(graph, original)
+})
+
+test('MD treats Markdown fences, Mermaid syntax, quotes and line breaks as label text', async () => {
+  const { flowMarkdown, diagramFilename } = await import('../agent-plugin/client/diagram-export.mjs')
+  assert.equal(diagramFilename('询价/比价', 7, 'md'), '询价_比价-第7版.md')
+  const text = flowMarkdown({ title: '流程\n```', nodes: [
+    { id: 'A', kind: 'step', label: '复核 "A|B"\r\n金额 < 20 & #1' },
+    { id: 'B', kind: 'step', label: '完成\n```\n%%{init: {}}%%' },
+  ], edges: [{ from: 'A', to: 'B', kind: 'normal', label: 'a|"b"\n> 5' }] })
+  assert.equal(text.match(/```/g).length, 2)
+  assert.ok(!text.includes('%%'))
+  assert.ok(text.includes('accTitle: 流程 #96;#96;#96;'))
+  assert.ok(text.includes('N1["复核 #34;A#124;B#34;<br/>金额 #60; 20 #38; #35;1"]'))
+  assert.ok(text.includes('N1 -->|"a#124;#34;b#34;<br/>#62; 5"| N2'))
+  assert.equal(flowMarkdown({ title: '', nodes: [{ id: 'only', kind: 'step', label: '独立步骤' }], edges: [] }),
+    '```mermaid\nflowchart TD\n    N1["独立步骤"]\n```\n')
+})
+
 test('diagram images use the full viewBox at double resolution and constrain large canvases proportionally', async () => {
   const { rasterSize } = await import('../agent-plugin/client/diagram-export.mjs')
   assert.deepEqual(rasterSize({ x: -123, y: 91, width: 372, height: 1044 }), { width: 744, height: 2088 })

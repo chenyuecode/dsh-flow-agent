@@ -120,3 +120,10 @@ test('a new epoch-timestamped session preserves the earlier session for switchin
   assert.deepEqual(afterBack.map(({ id }) => id), ['later', 'earlier'])
   assert.equal(afterBack.find(({ id }) => id === 'earlier').title, '已梳理')
 })
+
+test('the 1.4 runtime check accepts only compatible stable Node versions', async () => {
+  const {supportsNode,nodeRange} = await import('../agent-plugin/scripts/runtime.mjs')
+  assert.equal(packageInfo.engines.node,nodeRange)
+  for (const v of ['24.22.3','24.23.0','26.13.1','27.0.0']) assert.equal(supportsNode(v),true,v)
+  for (const v of ['22.21.0','24.22.2','24.22.3-beta.1','25.4.0','26.13.0']) assert.equal(supportsNode(v),false,v)
+})

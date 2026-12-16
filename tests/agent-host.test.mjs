@@ -95,6 +95,171 @@ const deferred = () => {
   return { promise, resolve }
 }
 
+test('an independent mind map accepts transcribed and typed turns, survives restart and never edits the existing flow', async t => {
+  const initial = { id: 'root', label: '项目交底', children: [{ id: 'docs', label: '资料' }, { id: 'site', label: '现场' }] }
+  const llm = modelFixture(async input => {
+    if (input.graph) return answer('已建流程。', 'edit', [{ op: 'addNode', node: oneStep }])
+    if (!input.tree) return answer('已建脑图。', 'edit', [{ op: 'createMap', root: initial }])
+    if (input.text === '把它移走') return answer('要移动哪个分支？', 'clarify')
+    if (input.text === '在资料下加施工图') return answer('已补充。', 'edit', [{ op: 'addBranch', parentId: 'docs', branch: { id: 'drawing', label: '施工图' } }])
+    if (input.text === '把施工图移到现场') return answer('已移动。', 'edit', [{ op: 'moveBranch', id: 'drawing', parentId: 'site' }])
+    return answer('重新整理。', 'edit', [{ op: 'createMap', root: initial }])
+  })
+  const spoken = '以项目交底为中心，分成资料和现场'
+  const app = await host(t, { llm, speech: { status: { state: 'ready' }, resolve: x => x, transcribe: async () => ({ text: spoken }) } })
+  const { currentId } = await app.request('bootstrap')
+  const flow = (await app.request('send', { sessionId: currentId, requestId: 'flow', text: '经办人提交' })).session
+  const { session: fresh } = await app.request('newSession', { diagramType: 'mindmap' })
+  const sessionId = fresh.id
+  const send = (requestId, text) => app.request('send', { sessionId, requestId, text })
+  assert.equal(fresh.trail[0].label, '脑图')
+  assert.equal((await app.send('newSession', { diagramType: 'other' })).body.code, 'INVALID_DIAGRAM_TYPE')
+  const { text } = await app.request('transcribe', { audioBase64: wave().toString('base64') })
+  assert.equal((await app.request('getSession', { sessionId })).session.turns.length, 0)
+  assert.equal((await send('voice', text)).session.graph.title, '项目交底')
+  assert.equal((await send('add', '在资料下加施工图')).session.revision, 2)
+  assert.equal((await send('add', '在资料下加施工图')).session.revision, 2)
+  const { session } = await send('move', '把施工图移到现场')
+  assert.ok(session.graph.edges.some(e => e.from === 'site' && e.to === 'drawing'))
+  assert.equal((await send('clarify', '把它移走')).session.turns.at(-1).questions.length, 1)
+  assert.equal((await send('oops', '把现场改名')).session.revision, 3)
+  assert.equal((await send('confirm', '确认')).session.revision, 4)
+  assert.equal((await app.send('openSubflow', { sessionId, nodeId: 'docs' })).body.code, 'MINDMAP_SUBFLOW')
+  await app.close()
+  const reopened = await host(t, { llm, home: app.directory })
+  assert.equal((await reopened.request('bootstrap')).sessions.find(s => s.id === sessionId).diagramType, 'mindmap')
+  assert.equal((await reopened.request('getSession', { sessionId })).session.revision, 4)
+  assert.deepEqual((await reopened.request('getSession', { sessionId: currentId })).session, flow)
+  const log = await reopened.request('exportLog', { sessionId, kind: 'conversation' })
+  assert.match(log.content, /当前脑图：项目交底/)
+  assert.match(log.content, /新增分支关系：.*现场.*施工图/)
+})
+
+const mindTopic = (id, label, children = []) => ({ id, label, children })
+const handoff = mindTopic('project', '项目交底', [
+  mindTopic('people', '人员', [mindTopic('engineer', '工艺员')]),
+  mindTopic('docs', '资料', [mindTopic('doc-review', '复核')]),
+  mindTopic('site', '现场', [mindTopic('site-review', '复核')]),
+])
+
+async function mindWorkspace(t) {
+  const llm = modelFixture(async ({ text, selectedTopic }) => {
+    if (text === '建立交底脑图') return answer('已建图。', 'edit', [{ op: 'createMap', root: handoff }])
+    if (text === '在人员下加班组长') return answer('已加。', 'edit', [{ op: 'addBranch', parentId: 'people', branch: mindTopic('leader', '班组长') }])
+    if (text === '删除资料并改名') return answer('已修改。', 'edit', [{ op: 'removeBranch', id: 'docs' }, { op: 'renameTopic', id: 'project', label: '施工交底' }])
+    if (text === '在这里加签字' && selectedTopic) return answer('已加。', 'edit', [{ op: 'addBranch', parentId: '@selected', branch: mindTopic('sign', '签字') }])
+    return answer('要加在哪个复核下面？', 'clarify')
+  })
+  const app = await host(t, { llm })
+  await app.request('bootstrap')
+  const { session: fresh } = await app.request('newSession', { diagramType: 'mindmap' })
+  const send = async (id, text, targetTopic) => (await app.request('send', { sessionId: fresh.id, requestId: id, text, targetTopic })).session
+  const initial = await send('create', '建立交底脑图')
+  return { app, send, llm, initial, sessionId: fresh.id }
+}
+
+test('selected duplicate leaf is carried to the model by stable ID and path; retries cannot change the target', async t => {
+  const { app, send, llm, initial, sessionId } = await mindWorkspace(t)
+  const target = { id: 'doc-review', revision: initial.revision }
+  const session = await send('focus', '在这里加签字', target)
+  assert.deepEqual(llm.requests.at(-1).input.selectedTopic, { id: 'doc-review', path: ['项目交底', '资料', '复核'] })
+  assert.ok(session.graph.edges.some(e => e.from === 'doc-review' && e.to === 'sign'))
+  assert.ok(!session.graph.edges.some(e => e.from === 'site-review' && e.to === 'sign'))
+  assert.equal(session.turns.at(-1).text, '在这里加签字')
+  assert.equal((await send('focus', '在这里加签字', target)).revision, 2)
+  const different = await app.send('send', { sessionId, requestId: 'focus', text: '在这里加签字', targetTopic: { ...target, id: 'site-review' } })
+  assert.equal(different.body.code, 'REQUEST_ID_CONFLICT')
+  await send('remove', '删除资料并改名')
+  const stale = await app.send('send', { sessionId, requestId: 'stale', text: '在这里加签字', targetTopic: target })
+  assert.equal(stale.body.code, 'MIND_TARGET_CHANGED')
+})
+
+test('undo restores an entire mind-map turn after restart, preserves subsequent clarification, and retries only once', async t => {
+  const { app, send, llm, initial, sessionId } = await mindWorkspace(t)
+  const changed = await send('delete', '删除资料并改名')
+  await send('question', '再说明一下')
+  await app.close()
+  const restored = await host(t, { llm, home: app.directory })
+  const payload = { sessionId, requestId: 'undo-delete', turnId: 'delete', expectedRevision: changed.revision }
+  const calls = llm.requests.length
+  const { session } = await restored.request('undoMindTurn', payload)
+  assert.deepEqual(session.graph, initial.graph)
+  assert.deepEqual(session.mindBranches, initial.mindBranches)
+  assert.equal(session.title, initial.title)
+  assert.equal(session.revision, 3)
+  assert.equal(session.undoableTurnId, 'create')
+  assert.equal(session.turns.find(turn => turn.id === 'question').questions.length, 1)
+  assert.equal(session.turns.find(turn => turn.id === 'delete').undoneAtRevision, 3)
+  assert.equal((await restored.request('undoMindTurn', payload)).session.turns.length, session.turns.length)
+  assert.equal((await restored.send('undoMindTurn', { ...payload, requestId: 'old-request' })).status, 409)
+  const empty = (await restored.request('undoMindTurn', { ...payload, turnId: 'create', requestId: 'undo-first', expectedRevision: 3 })).session
+  assert.equal(empty.graph.nodes.length, 0)
+  assert.equal(empty.undoableTurnId, null)
+  assert.equal(llm.requests.length, calls)
+})
+
+test('a first edit of a 0.6.0 map preserves the exact prior left and right branches across persistence and rendering', async t => {
+  const { app, send, initial, sessionId } = await mindWorkspace(t)
+  const { renderMindMap } = await import('../agent-plugin/client/diagram/mind-map.mjs')
+  const initialSides = renderMindMap(initial.graph).geometry.nodes.filter(n => n.depth === 1).map(n => [n.id, n.direction])
+  assert.deepEqual(initialSides, [['people','right'],['docs','right'],['site','left']])
+  const db = new DatabaseSync(join(app.directory, 'state.sqlite'))
+  try {
+    const data = JSON.parse(db.prepare('SELECT body FROM agent_state WHERE id=1').get().body)
+    delete data.sessions[sessionId].mindBranches
+    delete data.sessions[sessionId].mindUndo
+    db.prepare('UPDATE agent_state SET body=? WHERE id=1').run(JSON.stringify(data))
+  } finally { db.close() }
+  const next = await send('leader', '在人员下加班组长')
+  const read = (await app.request('getSession', {sessionId})).session
+  for (const folded of [undefined, new Set(['people'])]) {
+    const view = renderMindMap(read.graph, undefined, folded, read.mindBranches)
+    assert.deepEqual(view.geometry.nodes.filter(n => n.depth === 1).map(n => [n.id,n.direction]), initialSides)
+  }
+  assert.equal(next.mindBranches.docs.side, 'right')
+  assert.equal(next.undoableTurnId, 'leader')
+})
+
+test('a queued voice turn cannot attach to a deleted-and-recreated topic, and undo cannot race a running edit', async t => {
+  const started = deferred(), proceed = deferred()
+  const llm = modelFixture(async ({ tree, text }) => {
+    if (!tree) return answer('已建图。', 'edit', [{ op:'createMap',root:handoff }])
+    if (text === '更换资料分支') {
+      started.resolve()
+      await proceed.promise
+      return answer('已替换。','edit', [
+        {op:'removeBranch', id:'docs'}, {op:'addBranch',parentId:'project',branch:mindTopic('docs','新资料',[mindTopic('doc-review','新复核')])},
+      ])
+    }
+    return answer('已加。','edit',[{op:'addBranch',parentId:'@selected',branch:mindTopic('sign','签字')}])
+  })
+  const app=await host(t,{llm})
+  await app.request('bootstrap')
+  const sessionId=(await app.request('newSession',{diagramType:'mindmap'})).session.id
+  const send=(id,text,targetTopic)=>app.request('send',{sessionId,requestId:id,text,targetTopic})
+  await send('create','建图')
+  const swap=send('replace','更换资料分支')
+  await started.promise
+  const pendingUndo=await app.send('undoMindTurn',{sessionId,turnId:'create',requestId:'too-soon',expectedRevision:1})
+  const voice=send('voice','在这里加签字',{id:'doc-review',revision:1})
+  try {
+    for (let i=0;i<50;i++) {
+      if ((await app.request('getSession',{sessionId})).session.turns.some(t=>t.id==='voice')) break
+      await new Promise(r=>setTimeout(r,5))
+    }
+  } finally { proceed.resolve() }
+  await swap
+  const {session}=await voice
+  assert.equal(pendingUndo.body.code,'MIND_TURN_PENDING')
+  assert.equal(session.revision,2)
+  assert.equal(session.turns.at(-1).questions.length,1)
+  assert.equal(llm.requests.length,2)
+  const restored=await app.request('undoMindTurn',{sessionId,turnId:'replace',requestId:'restore',expectedRevision:2})
+  assert.equal(restored.session.graph.nodes.find(n=>n.id==='doc-review').label,'复核')
+  const staleAfterUndo=await app.send('send',{sessionId,requestId:'late',text:'在这里加签字',targetTopic:{id:'doc-review',revision:2}})
+  assert.equal(staleAfterUndo.body.code,'MIND_TARGET_CHANGED')
+})
+
 test('PDF export uses the saved layer and revision, produces a vector document on Mac, and leaves the session intact', async t => {
   const graph = { title: '采购与审核', nodes: [oneStep], edges: [] }
   const llm = modelFixture(async () => answer('已记录。', 'edit', [{ op: 'replaceGraph', graph }]))
