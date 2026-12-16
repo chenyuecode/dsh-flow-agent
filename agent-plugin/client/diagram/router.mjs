@@ -8,11 +8,15 @@ const west = 1
 const south = 2
 const north = 3
 const directions = [east, west, south, north]
+const directionBySide = new Map([['right', east], ['left', west], ['bottom', south], ['top', north]])
 const opposite = (direction) => direction ^ 1
 const horizontal = (direction) => direction < 2
 const clearance = 8
 const turnCost = 15
 const crossingCost = 295
+// Prefer a few extra bends to moving a terminal off the midpoint. A
+// crossing still costs more than moving both ends to neighbouring ports.
+const offsetCost = 80
 const gapRadius = 6
 
 function segments(points) {
@@ -131,12 +135,13 @@ function port(node, direction, offset, incoming) {
   const halfDepth = alongX ? node.w / 2 : node.h / 2
   const halfLength = alongX ? node.h / 2 : node.w / 2
   const depth = node.shape === 'diamond' ? halfDepth * (1 - Math.abs(offset) / halfLength) : halfDepth
-  const terminalDepth = depth + (incoming ? 3 : 0)
-  const outsideDepth = Math.max(halfDepth + clearance, terminalDepth + 14)
+  // Keep both terminals on the contour. The two straight leads fit in the
+  // minimum 26-unit gap, with a little extra room for the arrow at the end.
+  const outsideDepth = Math.max(halfDepth + clearance, depth + (incoming ? 14 : 12))
   const place = (position) => alongX
     ? point(node.cx + position * sign, node.cy + offset)
     : point(node.cx + offset, node.cy + position * sign)
-  return { terminal: place(terminalDepth), outside: place(outsideDepth), direction, offset }
+  return { terminal: place(depth), outside: place(outsideDepth), direction, offset }
 }
 
 function manualSidePreferences(node, other, kind, incoming) {
@@ -150,11 +155,7 @@ function manualSidePreferences(node, other, kind, incoming) {
   const useSide = separateX && (!separateY || Math.abs(dx) > Math.abs(dy) || branch)
   const primary = useSide ? side : vertical
   const secondary = useSide ? vertical : side
-  const verticalOffset = Math.sign(dx) * 12
-  const sideOffset = Math.sign(dy) * 12
-  const offset = (direction) => horizontal(direction) ? sideOffset : verticalOffset
-  return [[primary, 0, offset(primary)], [secondary, 29, offset(secondary)],
-    [opposite(secondary), 42, offset(secondary)], [opposite(primary), 58, offset(primary)]]
+  return [[primary, 0], [secondary, 29], [opposite(secondary), 42], [opposite(primary), 58]]
 }
 
 function sidePreferences(node, other, kind, incoming, fanOffset, manual) {
@@ -163,40 +164,43 @@ function sidePreferences(node, other, kind, incoming, fanOffset, manual) {
   const side = dx < 0 ? west : east
   if (manual && node !== other && kind !== 'return') return manualSidePreferences(node, other, kind, incoming)
   if (kind === 'return' || node.layer === other.layer || (incoming ? dy > 0 : dy < 0)) {
-    // Both ends of a review loop prefer the same outer side. An upper
-    // shoulder on the target keeps its arrow apart from the outgoing branch.
+    // A self-loop needs distinct exit and entry points on its outer side.
     const outer = node === other || incoming || dx <= 0 ? east : west
+    const shoulder = node === other ? (incoming ? -1 : 1) : 0
     return [
-      [outer, 0, incoming ? -22 : (node === other ? 22 : 0)],
-      [opposite(outer), 12, incoming ? -22 : (node === other ? 22 : 0)],
-      [incoming ? north : south, 37, incoming ? -18 : 18],
-      [incoming ? south : north, 44, incoming ? -18 : 18],
+      [outer, 0, 22 * shoulder], [opposite(outer), 12, 22 * shoulder],
+      [incoming ? north : south, 37, 18 * shoulder], [incoming ? south : north, 44, 18 * shoulder],
     ]
   }
   const vertical = incoming ? north : south
-  const verticalOffset = dx === 0 ? 0 : Math.sign(dx) * 12
   if (fanOffset !== undefined || (kind === 'exception' && !incoming && node.shape === 'diamond' && dx !== 0)) {
+    const verticalOffset = fanOffset === undefined ? 0 : Math.sign(dx) * 12
     return [[side, 0, fanOffset ?? 0], [vertical, 34, verticalOffset], [opposite(side), 55, 0], [opposite(vertical), 65, verticalOffset]]
   }
-  return [[vertical, 0, verticalOffset], [side, 29, incoming ? -12 : 12],
-    [opposite(side), 42, incoming ? -12 : 12], [opposite(vertical), 58, verticalOffset]]
+  return [[vertical, 0], [side, 29], [opposite(side), 42], [opposite(vertical), 58]]
 }
 
 function ports(node, other, kind, incoming, taken, drawing, options) {
   const result = []
   const fanOffset = incoming ? options.fanInOffset : options.fanOutOffset
-  for (const [direction, sideCost, preferred] of sidePreferences(node, other, kind, incoming, fanOffset, options.manual)) {
+  const fixed = options.pin
+  const preferences = fixed ? [[incoming ? fixed.end : fixed.start, 0, 0]]
+    : sidePreferences(node, other, kind, incoming, fanOffset, options.manual)
+  const centered = !!fixed || (node !== other && fanOffset === undefined)
+  for (const [direction, sideCost, preferred = 0] of preferences) {
     const extent = (horizontal(direction) ? node.h : node.w) / 2 - 9
     const spacing = options.portSpacing
-    const shifts = []
-    for (let index = 0; index <= Math.floor(extent / spacing); index += 1) {
-      shifts.push(index * spacing)
-      if (index !== 0) shifts.push(-index * spacing)
+    // While dragging just one endpoint, the other one can sit on an offset
+    // lane of a parallel route. Keep the preview attached to its actual spot.
+    const anchor = options.exact && (incoming ? options.toSpot : options.fromSpot)
+    const shifts = [anchor ? (horizontal(direction) ? anchor.y - node.cy : anchor.x - node.cx) : 0]
+    for (let index = 1; !options.exact && index * spacing <= extent; index += 1) {
+      shifts.push(index * spacing, -index * spacing)
     }
     shifts.sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred))
     let choices = 0
     for (const offset of shifts) {
-      if (node === other && (incoming ? offset >= 0 : offset <= 0)) continue
+      if (node === other && (!fixed || fixed.start === fixed.end) && (incoming ? offset >= 0 : offset <= 0)) continue
       if (taken.some((existing) => existing.direction === direction && Math.abs(existing.offset - offset) < spacing)) continue
       const candidate = port(node, direction, offset, incoming)
       const { terminal, outside } = candidate
@@ -205,8 +209,9 @@ function ports(node, other, kind, incoming, taken, drawing, options) {
       const penalty = drawing.cost(alongX, lane, alongX ? terminal.x : terminal.y,
         alongX ? outside.x : outside.y, node, true)
       if (!Number.isFinite(penalty)) continue
-      const offsetWeight = fanOffset !== undefined && sideCost === 0 ? 3 : 0.64
-      result.push({ ...candidate, cost: sideCost + Math.abs(offset - preferred) * offsetWeight + distance(terminal, outside) + penalty })
+      const offsetWeight = !fixed && fanOffset !== undefined && sideCost === 0 ? 3 : 0.64
+      const offCenter = centered && offset !== 0 ? offsetCost : 0
+      result.push({ ...candidate, cost: sideCost + offCenter + Math.abs(offset - preferred) * offsetWeight + distance(terminal, outside) + penalty })
       choices += 1
       if (choices === options.portsPerSide) break
     }
@@ -403,7 +408,8 @@ const crowded = { ...expanded, strokeClearance: 2, junctionClearance: 5, portSpa
 const emergency = { ...crowded, soften: true, maxExpansions: Infinity }
 
 // On a clear stacked pair, direct links can all use distinct aligned
-// ports. Even a legacy graph with many named conditions needs no detours.
+// ports. Allow marked crossings of previously pinned paths, but never
+// overlaps or contacts with an existing bend.
 function parallelDrop(nodes, occupied, source, target, used) {
   const spacing = 10
   const drawing = lanes(nodes, occupied, standard)
@@ -416,9 +422,9 @@ function parallelDrop(nodes, occupied, source, target, used) {
     const end = port(target, north, offset, true)
     const x = start.terminal.x
     if (start.outside.y >= end.outside.y
-      || drawing.cost(false, x, start.terminal.y, start.outside.y, source, true) !== 0
-      || drawing.cost(false, x, start.outside.y, end.outside.y, null, true) !== 0
-      || drawing.cost(false, x, end.outside.y, end.terminal.y, target, true) !== 0) continue
+      || !Number.isFinite(drawing.cost(false, x, start.terminal.y, start.outside.y, source))
+      || !Number.isFinite(drawing.cost(false, x, start.outside.y, end.outside.y))
+      || !Number.isFinite(drawing.cost(false, x, end.outside.y, end.terminal.y, target))) continue
     return { points: [start.terminal, end.terminal], start, end }
   }
   return null
@@ -452,8 +458,8 @@ function manualParallelDrop(nodes, occupied, source, target, used) {
       const end = port(target, inDirection, lane - target[middle], true)
       if (used.get(source.id).some((other) => other.direction === direction && Math.abs(other.offset - start.offset) < spacing)
         || used.get(target.id).some((other) => other.direction === inDirection && Math.abs(other.offset - end.offset) < spacing)) continue
-      if (drawing.cost(alongX, lane, start.terminal[axis], midpoint, source, true) !== 0
-        || drawing.cost(alongX, lane, midpoint, end.terminal[axis], target, true) !== 0) continue
+      if (!Number.isFinite(drawing.cost(alongX, lane, start.terminal[axis], midpoint, source))
+        || !Number.isFinite(drawing.cost(alongX, lane, midpoint, end.terminal[axis], target))) continue
       start.terminal[across] = lane
       end.terminal[across] = lane
       return { points: [start.terminal, end.terminal], start, end }
@@ -607,40 +613,88 @@ function orderFanPorts(pending) {
   }
 }
 
-export function routeFlowEdges(nodes, placement, edges, parallelCounts) {
-  const occupied = new OccupiedPaths()
-  const used = new Map(nodes.map(({ id }) => [id, []]))
-  const byId = placement.byId
-  const pending = edges.map((edge, index) => {
-    const source = byId.get(edge.from)
-    const target = byId.get(edge.to)
-    return { index, edge, source, target, priority: priority(edge, source, target, placement.manual) }
-  }).sort((a, b) => a.priority - b.priority
-    || (placement.manual ? a.source.cy - b.source.cy || a.target.cy - b.target.cy
-      : a.source.layer - b.source.layer || a.target.layer - b.target.layer)
-    || Math.abs(a.source.cx - a.target.cx) - Math.abs(b.source.cx - b.target.cx)
-    || a.source.cx - b.source.cx || a.target.cx - b.target.cx || a.index - b.index)
-  const bounds = {
+function edgeKey({ from, to, kind, label }) {
+  return JSON.stringify([from, to, kind, label])
+}
+
+function requestedPorts(link) {
+  const start = directionBySide.get(link?.fromSide)
+  const end = directionBySide.get(link?.toSide)
+  return start === undefined || end === undefined ? null : { start, end }
+}
+
+function routingBounds(nodes, placement) {
+  return {
     ...placement,
     left: Math.min(...nodes.map(({ x }) => x)),
     right: Math.max(...nodes.map(right)),
     top: Math.min(...nodes.map(({ y }) => y)),
     bottom: Math.max(...nodes.map(bottom)),
   }
+}
+
+// Mind-map siblings may share their first or last leg. Keep both anchors
+// exact and penalise shared strokes while still forbidding node interiors.
+export function routeFixedEdges(nodes, edges, reserved = []) {
+  const byId = new Map(nodes.map(node => [node.id, node]))
+  const used = new Map(nodes.map(node => [node.id, []]))
+  const bounds = routingBounds(nodes, { manual: true })
+  const occupied = new OccupiedPaths()
+  for (const points of reserved) occupied.add(points)
+  return edges.map(edge => {
+    const source = byId.get(edge.from)
+    const target = byId.get(edge.to)
+    const pin = requestedPorts(edge)
+    if (!source || !target || source === target || !pin) return null
+    const find = options => search(nodes, bounds, occupied, source, target, 'normal', used,
+      { ...options, manual: true, exact: true, soften: true, pin, fromSpot:edge.fromSpot, toSpot:edge.toSpot })
+    const route = find(standard) ?? find(expanded) ?? find(emergency)
+    if (!route) return null
+    occupied.add(route.points)
+    return { points: route.points }
+  })
+}
+
+export function routeFlowEdges(nodes, placement, edges, parallelCounts, connections = []) {
+  const occupied = new OccupiedPaths()
+  const used = new Map(nodes.map(({ id }) => [id, []]))
+  const byId = placement.byId
+  const pins = new Map()
+  for (const link of Array.isArray(connections) ? connections : []) {
+    const pin = requestedPorts(link)
+    if (pin) pins.set(edgeKey(link), pin)
+  }
+  const pending = edges.map((edge, index) => {
+    const source = byId.get(edge.from)
+    const target = byId.get(edge.to)
+    const pin = pins.get(edgeKey(edge))
+    return { index, edge, source, target, pin, priority: priority(edge, source, target, placement.manual) }
+  }).sort((a, b) => Number(!!b.pin) - Number(!!a.pin) || a.priority - b.priority
+    || (placement.manual ? a.source.cy - b.source.cy || a.target.cy - b.target.cy
+      : a.source.layer - b.source.layer || a.target.layer - b.target.layer)
+    || Math.abs(a.source.cx - a.target.cx) - Math.abs(b.source.cx - b.target.cx)
+    || a.source.cx - b.source.cx || a.target.cx - b.target.cx || a.index - b.index)
+  const bounds = routingBounds(nodes, placement)
   if (!placement.manual) orderFanPorts(pending)
   const result = []
-  for (const { index, edge, source, target, fanOutOffset, fanInOffset } of pending) {
+  for (const { index, edge, source, target, pin, fanOutOffset, fanInOffset } of pending) {
     const find = (options) => search(nodes, bounds, occupied, source, target, edge.kind, used,
       { ...options, fanOutOffset, fanInOffset, manual: placement.manual })
     const multiplicity = parallelCounts.get(source.id).get(target.id) ?? 0
-    let drop = null
-    if (multiplicity > 16 && edge.kind !== 'return') {
-      if (placement.manual) drop = manualParallelDrop(nodes, occupied, source, target, used)
+    // Reserve requested ports before automatic links. Only offset a requested
+    // endpoint when occupied or inaccessible, then fall back to other sides.
+    let route
+    if (pin) route = find({ ...standard, pin, exact: true }) ?? find({ ...expanded, pin, exact: true })
+    if (!route && multiplicity > 16 && edge.kind !== 'return') {
+      if (placement.manual) route = manualParallelDrop(nodes, occupied, source, target, used)
         ?? manualParallelWrap(nodes, occupied, source, target, used)
-      else if (source.layer < target.layer && source.cx === target.cx) drop = parallelDrop(nodes, occupied, source, target, used)
+      else if (source.layer < target.layer && source.cx === target.cx) route = parallelDrop(nodes, occupied, source, target, used)
     }
-    const loop = source === target ? simpleLoop(nodes, occupied, source, edge.kind, used.get(source.id)) : null
-    const route = drop ?? loop ?? find(standard) ?? find(expanded) ?? find(crowded) ?? find(emergency)
+    if (!route && pin) {
+      route = find({ ...standard, pin }) ?? find({ ...expanded, pin }) ?? find({ ...crowded, pin })
+    }
+    if (!route && source === target) route = simpleLoop(nodes, occupied, source, edge.kind, used.get(source.id))
+    route ??= find(standard) ?? find(expanded) ?? find(crowded) ?? find(emergency)
     if (!route) throw new Error(`无法定位流程连线端口（${edge.from} → ${edge.to}）。`)
     occupied.add(route.points)
     used.get(source.id).push(route.start)

@@ -80,7 +80,7 @@ function wrapChinese(paragraph, maxWidth, getWidth) {
 
 // The upstream wrapper preserves explicit newlines and CJK words. Break a
 // single oversized token too, so identifiers and URLs stay inside a node.
-function wrap(label, maxWidth, measurer, bold = false) {
+export function wrapNodeLabel(label, maxWidth, measurer, bold = false) {
   const measure = measurer && ((text, style) => measurer(text, { ...style, bold }))
   const style = { fontSize }
   const getWidth = (text) => measureLine(text, style, measure)
@@ -112,7 +112,7 @@ function wrap(label, maxWidth, measurer, bold = false) {
 function nodeDocument(node, showException, measurer, portDemand, branchDemand, parallelDemand) {
   const isDecision = node.kind === 'decision'
   const type = isDecision ? decision : step
-  const text = wrap(node.label, 122, measurer, isDecision)
+  const text = wrapNodeLabel(node.label, 122, measurer, isDecision)
   // For diamonds, reserve the taper at the first and last text baselines.
   // Only busy hubs grow. Reserve room on four sides for distinct arrows,
   // including flows made mostly of parallel links or return loops.
@@ -278,7 +278,7 @@ function moveCenter(node, { x, y }) {
   Object.assign(node, { cx: x, cy: y, x: x - node.w / 2, y: y - node.h / 2 })
 }
 
-function placeManualNodes(nodes, saved) {
+export function placeManualNodes(nodes, saved) {
   if (!saved || typeof saved !== 'object') return false
   const fixed = nodes.filter(({ id }) => Object.hasOwn(saved, id) && isLayoutPosition(saved[id]))
   if (!fixed.length) return false
@@ -325,18 +325,19 @@ function segmentBoxes(points) {
   })
 }
 
-function routeEdges(geometry, placement, edges, measurer, parallelCounts, supplements) {
-  const routes = routeFlowEdges(geometry.nodes, placement, edges, parallelCounts)
+function routeEdges(geometry, placement, edges, measurer, parallelCounts, supplements, connections) {
+  const routes = routeFlowEdges(geometry.nodes, placement, edges, parallelCounts, connections)
   return edges.map((edge, index) => {
     const { points, gaps, crossingMarks } = routes[index]
     const color = supplements.has(edge) ? supplementColor : edge.kind === 'normal' ? mainColor : exceptionColor
-    const label = edge.label ? wrap(edge.label, 130, measurer) : null
+    const label = edge.label ? wrapNodeLabel(edge.label, 130, measurer) : null
     const endAngle = Math.atan2(points.at(-1).y - points.at(-2).y, points.at(-1).x - points.at(-2).x)
     return {
       from: edge.from,
       to: edge.to,
       kind: 'polyline',
       semanticKind: edge.kind,
+      displayRole: supplements.has(edge) ? 'supplement' : edge.kind === 'normal' ? 'main' : edge.kind === 'return' ? 'return' : 'reject',
       points,
       gaps,
       crossingMarks,
@@ -510,7 +511,7 @@ function sizeCanvas(geometry, manual) {
   }
 }
 
-export function renderFlow(graph, measurer, manualPositions = {}) {
+export function renderFlow(graph, measurer, manualPositions = {}, connections = []) {
   if (!graph?.nodes?.length) return null
   const nodeOrder = new Map(graph.nodes.map(({ id }, index) => [id, index]))
   const edges = graph.edges.filter(({ from, to }) => nodeOrder.has(from) && nodeOrder.has(to))
@@ -564,8 +565,11 @@ export function renderFlow(graph, measurer, manualPositions = {}) {
   const geometry = layoutDoc(doc, { measurer })
   const placement = placeNodes(geometry, ranking)
   placement.manual = placeManualNodes(geometry.nodes, manualPositions)
-  for (const [index, node] of geometry.nodes.entries()) node.lines = doc.nodes[index].lines
-  geometry.edges = routeEdges(geometry, placement, byNodeAndCondition, measurer, parallelCounts, supplements)
+  for (const [index, node] of geometry.nodes.entries()) {
+    node.lines = doc.nodes[index].lines
+    node.displayRole = node.fill === exception.fill ? 'correction' : node.shape === 'diamond' ? 'decision' : 'step'
+  }
+  geometry.edges = routeEdges(geometry, placement, byNodeAndCondition, measurer, parallelCounts, supplements, connections)
   positionLabels(geometry, placement.manual)
   const rendered = new Map(byNodeAndCondition.map((edge, index) => [edge, geometry.edges[index]]))
   geometry.edges = edges.map((edge) => rendered.get(edge))
