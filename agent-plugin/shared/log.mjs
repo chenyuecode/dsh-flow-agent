@@ -4,30 +4,34 @@ function inline(value) {
   return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/[\\`*[\]<>]/g, '\\$&')
 }
 
-function nodeText(node) {
+function nodeText(node, mind) {
+  if (mind) return `「${inline(node.label)}」[${inline(node.id)}]`
   const kind = kindNames[node.kind] ?? node.kind
   return `「${inline(node.label)}」[${inline(node.id)}]（${kind}${node.tone === 'exception' ? '，异常' : ''}）`
 }
 
-function edgeText(edge) {
+function edgeText(edge, mind = false) {
+  if (mind) return `「${inline(edge.fromLabel)}」›「${inline(edge.toLabel)}」`
   const label = edge.label ? `，${inline(edge.label)}` : ''
   return `「${inline(edge.fromLabel)}」[${inline(edge.from)}] → 「${inline(edge.toLabel)}」[${inline(edge.to)}]（${kindNames[edge.kind] ?? edge.kind}${label}）`
 }
 
-function writeChanges(lines, { before, after, changes }) {
+function writeChanges(lines, { before, after, changes }, mind) {
   lines.push(`- 已提交 v${before} → v${after}`)
-  if (changes.title) lines.push(`  - 流程名称：「${inline(changes.title.before) || '未命名'}」→「${inline(changes.title.after) || '未命名'}」`)
-  for (const node of changes.nodesAdded) lines.push(`  - 新增节点：${nodeText(node)}`)
-  for (const node of changes.nodesRemoved) lines.push(`  - 删除节点：${nodeText(node)}`)
-  for (const node of changes.nodesUpdated) lines.push(`  - 修改节点：${nodeText(node.before)} → ${nodeText(node.after)}`)
-  for (const edge of changes.edgesAdded) lines.push(`  - 新增连线：${edgeText(edge)}`)
-  for (const edge of changes.edgesRemoved) lines.push(`  - 删除连线：${edgeText(edge)}`)
+  const subject = mind ? '主题' : '节点'
+  const link = mind ? '分支关系' : '连线'
+  if (changes.title) lines.push(`  - ${mind ? '中心主题' : '流程名称'}：「${inline(changes.title.before) || '未命名'}」→「${inline(changes.title.after) || '未命名'}」`)
+  for (const node of changes.nodesAdded) lines.push(`  - 新增${subject}：${nodeText(node, mind)}`)
+  for (const node of changes.nodesRemoved) lines.push(`  - 删除${subject}：${nodeText(node, mind)}`)
+  for (const node of changes.nodesUpdated) lines.push(`  - 修改${subject}：${nodeText(node.before, mind)} → ${nodeText(node.after, mind)}`)
+  for (const edge of changes.edgesAdded) lines.push(`  - 新增${link}：${edgeText(edge, mind)}`)
+  for (const edge of changes.edgesRemoved) lines.push(`  - 删除${link}：${edgeText(edge, mind)}`)
   if (changes.nodeOrder) {
     const order = list => list.map(node => `「${inline(node.label)}」[${inline(node.id)}]`).join(' / ')
     lines.push(`  - 节点顺序：${order(changes.nodeOrder.before)} → ${order(changes.nodeOrder.after)}`)
   }
   if (changes.edgeOrder) {
-    const order = list => list.map(edgeText).join(' / ')
+    const order = list => list.map(edge => edgeText(edge, mind)).join(' / ')
     lines.push(`  - 连线顺序：${order(changes.edgeOrder.before)} → ${order(changes.edgeOrder.after)}`)
   }
 }
@@ -62,7 +66,7 @@ function timestamp(value) {
   return `${localDate} UTC${sign}${hours}:${minutes}（${date.toISOString()}）`
 }
 
-function writeTurns(lines, turns, level) {
+function writeTurns(lines, turns, level, mind) {
   if (!turns.length) lines.push('', '尚无已发送的用户消息。')
   for (const [index, turn] of turns.entries()) {
     lines.push(
@@ -75,9 +79,11 @@ function writeTurns(lines, turns, level) {
     if (typeof turn.sentText === 'string' && turn.sentText !== turn.text) {
       lines.push('', `${level}# 首次发送文本`, '', ...rawText(turn.sentText))
     }
+    if (turn.targetTopic) lines.push('', `- 本轮选中主题：${pathText(turn.targetTopic.path)} [${inline(turn.targetTopic.id)}]`)
+    if (turn.undoneAtRevision) lines.push('', `- 本轮改动在第 ${turn.undoneAtRevision} 版已撤销。`)
     if (turn.edits?.length) {
       lines.push('', `${level}# 实际图变更`, '')
-      for (const edit of turn.edits) writeChanges(lines, edit)
+      for (const edit of turn.edits) writeChanges(lines, edit, mind)
     }
     if (turn.questions?.length) {
       lines.push('', `${level}# 待澄清`, '', ...turn.questions.map(question => `- ${inline(question)}`))
@@ -114,7 +120,7 @@ function writeSection(lines, section) {
     if (event.childId) lines.push(`- 子流程编号：${inline(event.childId)}`)
     if (event.note) lines.push('', '移除时的说明', '', ...rawText(event.note))
   }
-  writeTurns(lines, view.turns, '###')
+  writeTurns(lines, view.turns, '###', view.diagramType === 'mindmap')
 }
 
 export function formatLog(view, sessionId, sections = []) {
@@ -122,13 +128,13 @@ export function formatLog(view, sessionId, sections = []) {
     '# 流程梳理会话日志',
     '',
     `- DSH 会话：${inline(sessionId) || '会话编号未提供'}`,
-    `- 当前流程：${inline(view?.graph?.title) || '未命名'}`,
+    `- ${view?.diagramType === 'mindmap' ? '当前脑图' : '当前流程'}：${inline(view?.graph?.title) || '未命名'}`,
     `- 当前版本：${view?.revision ?? 0}`,
   ]
   if (sections.length) {
     for (const section of sections) writeSection(lines, section)
   } else {
-    writeTurns(lines, view?.turns ?? [], '##')
+    writeTurns(lines, view?.turns ?? [], '##', view?.diagramType === 'mindmap')
   }
   return lines.join('\n') + '\n'
 }

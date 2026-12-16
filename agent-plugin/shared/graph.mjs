@@ -1,9 +1,26 @@
-export const GRAPH_LIMITS = Object.freeze({ nodes: 60, edges: 120, operations: 120 })
+import { GRAPH_LIMITS, MIND_TOPIC_LIMIT } from './diagram-limits.mjs'
+
+export { GRAPH_LIMITS }
 export const nodeKinds = ['step', 'decision']
 export const nodeTones = ['normal', 'exception']
 export const edgeKinds = ['normal', 'exception', 'return']
 
 export class GraphEditError extends Error {}
+
+// Only these fixed messages can be shown for a rejected model proposal.
+export class GraphCapacityError extends GraphEditError {
+  constructor(code, message) {
+    super(message)
+    this.code = code
+  }
+}
+
+export function checkMindSize(count) {
+  if (count > MIND_TOPIC_LIMIT) {
+    throw new GraphCapacityError('MIND_TOPIC_LIMIT',
+      `一张脑图最多容纳 ${MIND_TOPIC_LIMIT} 个主题（含中心和折叠项）。本次新增会超出上限，未保存任何改动。请减少新增内容或另建脑图。`)
+  }
+}
 
 export function emptyGraph() {
   return { title: '', nodes: [], edges: [] }
@@ -92,17 +109,36 @@ function uniqueEdge(graph, candidate) {
 }
 
 function sizes(graph) {
-  if (graph.nodes.length > GRAPH_LIMITS.nodes) fail(`一张流程图最多包含 ${GRAPH_LIMITS.nodes} 个节点。`)
-  if (graph.edges.length > GRAPH_LIMITS.edges) fail(`一张流程图最多包含 ${GRAPH_LIMITS.edges} 条连线。`)
+  if (graph.nodes.length > GRAPH_LIMITS.nodes) throw new GraphCapacityError('FLOW_NODE_LIMIT',
+    `一张流程图最多包含 ${GRAPH_LIMITS.nodes} 个节点。本轮未提交，请拆分到子流程。`)
+  if (graph.edges.length > GRAPH_LIMITS.edges) throw new GraphCapacityError('FLOW_EDGE_LIMIT',
+    `一张流程图最多包含 ${GRAPH_LIMITS.edges} 条连线。本轮未提交，请拆分到子流程。`)
 }
 
-export function validatedGraph(value) {
+export function validatedGraph(value, diagramType = 'flow') {
   objectFields(value, ['title', 'nodes', 'edges'], '流程图')
   if (!Array.isArray(value.nodes) || !Array.isArray(value.edges)) fail('流程图需要 nodes 和 edges 两个数组。')
-  sizes(value)
+  if (diagramType === 'mindmap') {
+    checkMindSize(value.nodes.length)
+    if (value.edges.length !== value.nodes.length - 1) fail('脑图需要一个中心，每个分支应有一个父主题。')
+  } else sizes(value)
+  // Each operation validates its whole draft. Index once, including on large trees.
   const graph = { title: text(value.title, '流程名', 120, true), nodes: [], edges: [] }
-  for (const candidate of value.nodes) graph.nodes.push(uniqueNode(graph.nodes, node(candidate)))
-  for (const candidate of value.edges) graph.edges.push(uniqueEdge(graph, edge(candidate)))
+  const ids = new Set(), links = new Set()
+  for (const candidate of value.nodes) {
+    const item = node(candidate)
+    if (ids.has(item.id)) fail(`节点编号 ${item.id} 已存在。`)
+    ids.add(item.id)
+    graph.nodes.push(item)
+  }
+  for (const candidate of value.edges) {
+    const item = edge(candidate)
+    for (const id of [item.from, item.to]) if (!ids.has(id)) fail(`找不到节点 ${id}。`)
+    const key = edgeKey(item)
+    if (links.has(key)) fail(`连线 ${item.from} → ${item.to}（${item.label || '无标签'} / ${item.kind}）已存在。`)
+    links.add(key)
+    graph.edges.push(item)
+  }
   return graph
 }
 
@@ -155,6 +191,13 @@ function applyOne(graph, operation) {
       objectFields(operation, ['op', 'edge'], 'addEdge')
       edges.push(uniqueEdge(graph, edge(operation.edge)))
       break
+    case 'updateEdge': {
+      objectFields(operation, ['op', 'edge', 'replacement'], 'updateEdge')
+      const index = edgeIndex(edges, edge(operation.edge))
+      edges.splice(index, 1)
+      edges.splice(index, 0, uniqueEdge(graph, edge(operation.replacement)))
+      break
+    }
     case 'removeEdge':
       objectFields(operation, ['op', 'edge'], 'removeEdge')
       edges.splice(edgeIndex(edges, edge(operation.edge)), 1)
@@ -214,18 +257,19 @@ function orderChange(before, after, key, describe) {
   return { before: retainedBefore.map(describe), after: retainedAfter.map(describe) }
 }
 
-export function diffGraph(before, after) {
+export function diffGraph(before, after, removedIds) {
   const nodesBefore = indexBy(before.nodes, node => node.id)
   const nodesAfter = indexBy(after.nodes, node => node.id)
   const edgesBefore = mappedEdges(before)
   const edgesAfter = mappedEdges(after)
+  const replacements = removedIds?.size ? after.nodes.filter(node => removedIds.has(node.id) && nodesBefore.has(node.id)) : []
   return {
     title: before.title === after.title ? null : { before: before.title, after: after.title },
-    nodesAdded: after.nodes.filter(node => !nodesBefore.has(node.id)),
-    nodesRemoved: before.nodes.filter(node => !nodesAfter.has(node.id)),
+    nodesAdded: [...after.nodes.filter(node => !nodesBefore.has(node.id)), ...replacements],
+    nodesRemoved: [...before.nodes.filter(node => !nodesAfter.has(node.id)), ...replacements.map(node => nodesBefore.get(node.id))],
     nodesUpdated: after.nodes.flatMap(node => {
       const previous = nodesBefore.get(node.id)
-      return previous && JSON.stringify(previous) !== JSON.stringify(node) ? [{ before: previous, after: node }] : []
+      return previous && !removedIds?.has(node.id) && JSON.stringify(previous) !== JSON.stringify(node) ? [{ before: previous, after: node }] : []
     }),
     edgesAdded: [...edgesAfter].filter(([key]) => !edgesBefore.has(key)).map(([, edge]) => edge),
     edgesRemoved: [...edgesBefore].filter(([key]) => !edgesAfter.has(key)).map(([, edge]) => edge),
