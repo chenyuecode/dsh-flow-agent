@@ -2,25 +2,43 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Script } from 'node:vm'
+import { styles } from '../client/style.mjs'
+import { checkNode, nodeRange } from './runtime.mjs'
+
+checkNode()
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
 const PACKAGE = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 
 /** Modules inlined into the bundle, in dependency order. */
+if (PACKAGE.engines.node !== nodeRange) throw new Error('请核对包清单和构建脚本中的 Node 版本范围。')
 const MODULES = [
+  { id: 'diagram-limits', path: 'shared/diagram-limits.mjs' },
   { id: 'metrics', path: 'client/diagram/vendor/metrics.mjs' },
   { id: 'layout', path: 'client/diagram/vendor/layout.mjs' },
   { id: 'svg', path: 'client/diagram/vendor/svg.mjs' },
   { id: 'router', path: 'client/diagram/router.mjs' },
   { id: 'flow-layout-limits', path: 'shared/flow-layout-limits.mjs' },
   { id: 'flow', path: 'client/diagram/flow.mjs' },
+  { id: 'markmap-layout', path: 'client/diagram/vendor/markmap-layout.mjs' },
+  { id: 'mind-tree', path: 'shared/mind-tree.mjs' },
+  { id: 'mind-map', path: 'client/diagram/mind-map.mjs' },
+  { id: 'render', path: 'client/diagram/render.mjs' },
+  { id: 'drawio', path: 'client/drawio.mjs' },
   { id: 'diagram-export', path: 'client/diagram-export.mjs' },
   { id: 'node-controls', path: 'client/node-controls.mjs' },
   { id: 'api', path: 'client/api.mjs' },
   { id: 'audio', path: 'client/audio.mjs' },
+  { id: 'display', path: 'client/display.mjs' },
+  { id: 'magnetic', path: 'client/magnetic.mjs' },
   { id: 'graph-canvas', path: 'client/graph-canvas.mjs' },
-  { id: 'style', path: 'client/style.mjs' },
+  { id: 'mind-map-canvas', path: 'client/mind-map-canvas.mjs' },
+  { id: 'session-history', path: 'client/session-history.mjs' },
+  { id: 'change-history', path: 'client/change-history.mjs' },
+  { id: 'diagram-editor', path: 'client/diagram-editor.mjs' },
+  { id: 'inline-label', path: 'client/inline-label.mjs' },
   { id: 'ui', path: 'client/ui.mjs' },
 ]
 
@@ -116,6 +134,7 @@ ${license.split('\n').map((line) => ` * ${line}`.trimEnd()).join('\n')}
 
 window.__ModuleLoader__.load({
   id: '${PLUGIN_ID}',
+  meta: () => ({ stylesheets: { 'client/style.css': { text: () => ${JSON.stringify(styles)} } } }),
   factory(require) {
     const React = require('react')
     const __modules = {}
@@ -134,6 +153,7 @@ ${sections.join('\n\n')}
 const check = process.argv.includes('--check')
 const text = build()
 const target = join(ROOT, OUTPUT)
+new Script(text, { filename: OUTPUT })
 
 if (check) {
   let current = ''
