@@ -1,3 +1,5 @@
+[![丘山 · 流程梳理智能体 — 冰川双峰，点击下载最新正式版 / Process Mapping Agent — Download the latest release](docs/glacier-banner.png)](https://github.com/chenyuecode/dsh-flow-agent/releases/latest)
+
 # 流程梳理智能体 · Process Mapping Agent
 
 [简体中文](#中文) · [English](#english)
